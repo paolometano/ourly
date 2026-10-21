@@ -1,0 +1,19 @@
+# Static analysis rules. Run with: flutter analyze
+include: package:flutter_lints/flutter.yaml
+
+analyzer:
+  errors:
+    unused_import: error
+  exclude:
+    - build/**
+    - android/**
+    - web/**
+    - windows/**
+    - tools/node_modules/**
+    - functions/node_modules/**
+
+linter:
+  rules:
+    avoid_print: true
+    # The codebase uses the Dart formatter's one-statement `if` style.
+    curly_braces_in_flow_control_structures: false

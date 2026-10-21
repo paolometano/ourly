@@ -1,0 +1,3 @@
+# The webhook authenticates with its own secret header, not an end-user JWT.
+[functions.notify-partner]
+verify_jwt = false

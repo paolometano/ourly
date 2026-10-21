@@ -1,0 +1,7 @@
+{
+  "indexes": [],
+  "fieldOverrides": [{
+    "collectionGroup": "plans", "fieldPath": "remindAt",
+    "indexes": [{"order": "ASCENDING", "queryScope": "COLLECTION_GROUP"}]
+  }]
+}

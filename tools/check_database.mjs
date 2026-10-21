@@ -1,0 +1,100 @@
+// Database test: applies the SQL migrations to an isolated in-memory PostgreSQL (PGlite)
+// and verifies CRUD, isolation, privacy policies, notifications and hardening.
+// Run: npm install --prefix tools && npm test --prefix tools. Never touches live data.
+import { PGlite } from '@electric-sql/pglite';
+import { readFileSync } from 'node:fs';
+import assert from 'node:assert/strict';
+const db = new PGlite();
+const A='11111111-1111-4111-8111-111111111111', B='22222222-2222-4222-8222-222222222222', C='33333333-3333-4333-8333-333333333333';
+const pair='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', other='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+await db.exec(`
+create role anon; create role authenticated; create role service_role bypassrls;
+create schema auth; create schema storage;
+create table auth.users(id uuid primary key);
+create function auth.uid() returns uuid language sql stable as $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
+grant usage on schema auth, public, storage to authenticated, anon;
+grant execute on function auth.uid() to authenticated, anon;
+create table public.profiles(id uuid primary key, display_name text);
+create table public.couples(id uuid primary key);
+create table public.couple_members(couple_id uuid, user_id uuid);
+create table public.notes(id uuid primary key, couple_id uuid, author_id uuid, message text not null, created_at timestamptz default now());
+create table public.memories(id uuid primary key, couple_id uuid, author_id uuid, caption text, memory_date date, created_at timestamptz default now());
+create table public.plans(id uuid primary key, couple_id uuid, created_by uuid, title text, details text, plan_at timestamptz, completed boolean default false, created_at timestamptz default now());
+create table public.messages(id uuid primary key, couple_id uuid, sender_id uuid, created_at timestamptz default now());
+create table storage.buckets(id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
+create table storage.objects(id uuid default gen_random_uuid(), bucket_id text, name text);
+alter table storage.objects enable row level security;
+grant select, insert, update, delete on storage.objects to authenticated, anon;
+create publication supabase_realtime;
+insert into auth.users values ('${A}'),('${B}'),('${C}');
+insert into public.profiles values ('${A}','Alice'),('${B}','Bob'),('${C}','Other');
+insert into public.couples values ('${pair}'),('${other}');
+insert into public.couple_members values ('${pair}','${A}'),('${pair}','${B}'),('${other}','${C}');
+`);
+const sql=readFileSync(new URL('../supabase/migrations/202610170003_shared_features.sql', import.meta.url),'utf8');
+await db.exec(sql);
+// Release-hardening migration (indexes + app_config), applied twice to prove idempotence.
+const hardening=readFileSync(new URL('../supabase/migrations/202610180004_release_hardening.sql', import.meta.url),'utf8');
+await db.exec(hardening);
+await db.exec(hardening);
+// Repeat application also preserves records and triggers rather than duplicating.
+await db.exec(sql);
+async function asUser(user) { await db.exec(`reset role; set request.jwt.claim.sub='${user}'; set role authenticated;`); }
+async function denied(query, params=[]) { await assert.rejects(()=>db.query(query,params)); }
+const id='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+await asUser(A);
+await db.query('select public.ourly_content_save($1,$2,$3,$4)', ['notes',pair,id,{message:'Hello'}]);
+await db.query('select public.ourly_content_save($1,$2,$3,$4)', ['notes',pair,id,{message:'Updated'}]);
+await denied('select public.ourly_content_save($1,$2,$3,$4)', ['notes',other,id,{message:'No'}]);
+await denied('select public.ourly_content_page($1,$2,0)', ['notes',other]);
+await denied('select public.ourly_content_page($1,$2,0)', ['notes; drop table profiles',pair]);
+await denied('select public.ourly_content_save($1,$2,$3,$4)', ['notes',pair,id,{message:'   '}]);
+await asUser(B);
+let events=await db.query('select * from public.ourly_notifications');
+assert.equal(events.rows.length,1); assert.equal(events.rows[0].kind,'notes');
+await denied('select public.ourly_content_save($1,$2,$3,$4)', ['notes',pair,id,{message:'Partner overwrite'}]);
+await denied('select public.ourly_content_delete($1,$2,$3)', ['notes',pair,id]);
+await denied('update public.ourly_notifications set actor_id=$1', [B]);
+await db.query('update public.ourly_notifications set read_at=now()');
+await asUser(C);
+assert.equal((await db.query('select * from public.ourly_notifications')).rows.length,0);
+await denied('select public.ourly_content_page($1,$2,0)', ['notes',pair]);
+await asUser(A);
+const path=`${pair}/${A}/photo.jpg`;
+await db.query('insert into storage.objects(bucket_id,name) values ($1,$2)', ['ourly-memories',path]);
+await denied('insert into storage.objects(bucket_id,name) values ($1,$2)', ['ourly-memories',`${other}/${A}/bad.jpg`]);
+await db.query('select public.ourly_content_save($1,$2,$3,$4)', ['memories',pair,'dddddddd-dddd-4ddd-8ddd-dddddddddddd',{caption:'Photo',memory_date:'2026-10-17',photo_path:path}]);
+await asUser(B);
+assert.equal((await db.query('select * from storage.objects')).rows.length,1);
+await db.query('delete from storage.objects where name=$1',[path]);
+assert.equal((await db.query('select * from storage.objects')).rows.length,1);
+await asUser(C);
+assert.equal((await db.query('select * from storage.objects')).rows.length,0);
+await asUser(A);
+const plan='eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
+await db.query('select public.ourly_content_save($1,$2,$3,$4)', ['plans',pair,plan,{title:'Meet',details:'Lunch',plan_at:'2026-10-18T04:00:00Z'}]);
+await asUser(B);
+await db.query('select public.ourly_complete_plan($1,$2,true)',[pair,plan]);
+let page=(await db.query('select public.ourly_content_page($1,$2,0) as page',['plans',pair])).rows[0].page;
+assert.equal(page.rows[0].completed,true);
+await asUser(A);
+await db.query('select public.ourly_content_delete($1,$2,$3)', ['notes',pair,id]);
+page=(await db.query('select public.ourly_content_page($1,$2,0) as page',['notes',pair])).rows[0].page;
+assert.equal(page.total,0);
+await db.exec(`reset role; insert into public.messages values ('ffffffff-ffff-4fff-8fff-ffffffffffff','${pair}','${A}');`);
+await asUser(B);
+assert.equal((await db.query("select * from public.ourly_notifications where kind='messages'")).rows.length,1);
+assert.deepEqual((await db.query('select public.ourly_content_counts($1) as counts',[pair])).rows[0].counts,{notes:0,memories:1,plans:1});
+await asUser(C);
+await denied('select public.ourly_content_counts($1)',[pair]);
+console.log('PASS: migration and rerun, content CRUD, idempotent saves, membership isolation, author-only edits/deletes, shared completion, private photo policies, recipient-only alerts, notification trigger.');
+// Hardening checks: indexes exist and app_config is read-only for app users.
+const idx=(await db.query("select indexname from pg_indexes where schemaname='public'")).rows.map(r=>r.indexname);
+for (const name of ['ourly_couple_members_user','ourly_messages_history','ourly_notifications_unread']) assert.ok(idx.includes(name), `missing index ${name}`);
+await db.exec(`reset role; set role anon;`);
+assert.equal((await db.query('select latest_build from public.app_config where id=1')).rows[0].latest_build,1);
+await denied("update public.app_config set latest_build=99 where id=1");
+await denied("insert into public.app_config(id) values (2)");
+await db.exec('reset role');
+console.log('PASS: release hardening (indexes, read-only app_config).');
+await db.close();
