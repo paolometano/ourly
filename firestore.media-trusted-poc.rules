@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function currentCoupleMember(cid) {
+      let couple = get(/databases/$(database)/documents/couples/$(cid)).data;
+      let user = get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+      return signedIn() &&
+        couple.memberIds is list &&
+        couple.memberIds.size() == 2 &&
+        request.auth.uid in couple.memberIds &&
+        user.get('coupleId', null) == cid;
+    }
+
+    function validAssetId(assetId) {
+      return assetId.matches('[a-f0-9]{32}');
+    }
+
+    function manifestMembersMatch(cid, data) {
+      let members = get(/databases/$(database)/documents/couples/$(cid)).data.memberIds;
+      return members is list &&
+        members.size() == 2 &&
+        data.memberIds == members;
+    }
+
+    function publishedManifest(cid, assetId) {
+      let path = /databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId);
+      return exists(path) &&
+        get(path).data.coupleId == cid &&
+        get(path).data.verified == true &&
+        manifestMembersMatch(cid, get(path).data);
+    }
+
+    match /couples/{cid}/mediaPocAssets/{assetId} {
+      allow get: if validAssetId(assetId) &&
+        currentCoupleMember(cid) &&
+        resource.data.coupleId == cid &&
+        resource.data.verified == true &&
+        manifestMembersMatch(cid, resource.data);
+      allow list: if false;
+      allow create, update, delete: if false;
+
+      match /chunks/{chunkId} {
+        allow get: if validAssetId(assetId) &&
+          chunkId.matches('0|1|2|3') &&
+          currentCoupleMember(cid) &&
+          publishedManifest(cid, assetId) &&
+          int(chunkId) < get(/databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId)).data.chunkCount;
+        allow list: if false;
+        allow create, update, delete: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

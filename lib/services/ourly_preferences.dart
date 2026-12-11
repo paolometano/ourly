@@ -13,7 +13,85 @@ class OurlyPreferences extends ChangeNotifier with WidgetsBindingObserver {
   String language = 'en';
   bool remember = true;
   String? uid;
+  List<String> recentEmojis = [];
+  Set<String> favoriteEmojis = {};
+  String chatTheme = 'ourly';
+  String? chatWallpaperPath;
+  double chatWallpaperDim = 0.0;
+  double chatWallpaperBlur = 0.0;
+  String chatFontFamily = 'system';
   final Map<String, bool> notifications = {};
+  Set<int> reminderLeadMinutes = {1440};
+  static const chatThemes = {
+    'ourly': Color(0xFFFFDDE9),
+    'lavender': Color(0xFFE7E1FF),
+    'ocean': Color(0xFFDDF2FF),
+    'mint': Color(0xFFDDF6E9),
+    'sunset': Color(0xFFFFE5D6),
+  };
+
+  bool get isDark =>
+      themeMode == ThemeMode.dark ||
+      (themeMode == ThemeMode.system &&
+          WidgetsBinding.instance.platformDispatcher.platformBrightness ==
+              Brightness.dark);
+
+  Color get chatAccentColor => switch (chatTheme) {
+    'lavender' => const Color(0xFF6651C2),
+    'ocean' => const Color(0xFF236B9A),
+    'mint' => const Color(0xFF1A7650),
+    'sunset' => const Color(0xFFA84A21),
+    _ => const Color(0xFFB82F62),
+  };
+
+  Color backgroundFor(bool dark) => switch ((chatTheme, dark)) {
+    ('lavender', false) => const Color(0xFFF8F6FF),
+    ('lavender', true) => const Color(0xFF191622),
+    ('ocean', false) => const Color(0xFFF2F8FC),
+    ('ocean', true) => const Color(0xFF131C24),
+    ('mint', false) => const Color(0xFFF3FAF6),
+    ('mint', true) => const Color(0xFF142019),
+    ('sunset', false) => const Color(0xFFFFF7F2),
+    ('sunset', true) => const Color(0xFF241912),
+    (_, false) => const Color(0xFFFFF5F8),
+    (_, true) => const Color(0xFF1B151D),
+  };
+  Color get appBackgroundColor => backgroundFor(isDark);
+
+  Color surfaceFor(bool dark) => switch (chatTheme) {
+    'lavender' => dark ? const Color(0xFF292436) : const Color(0xFFFFFFFF),
+    'ocean' => dark ? const Color(0xFF202D37) : const Color(0xFFFFFFFF),
+    'mint' => dark ? const Color(0xFF223128) : const Color(0xFFFFFFFF),
+    'sunset' => dark ? const Color(0xFF34251D) : const Color(0xFFFFFFFF),
+    _ => dark ? const Color(0xFF2B222D) : const Color(0xFFFFFFFF),
+  };
+  Color get appSurfaceColor => surfaceFor(isDark);
+
+  Color textFor(bool dark) =>
+      dark ? const Color(0xFFF8EDF3) : const Color(0xFF2E2434);
+  Color get appTextColor => textFor(isDark);
+  Color mutedFor(bool dark) =>
+      dark ? const Color(0xFFC4B5C0) : const Color(0xFF746975);
+  Color get appMutedColor => mutedFor(isDark);
+
+  Color sentBubbleFor(bool dark) => switch (chatTheme) {
+    'lavender' => dark ? const Color(0xFF493D69) : const Color(0xFFE7E1FF),
+    'ocean' => dark ? const Color(0xFF29445A) : const Color(0xFFDDF2FF),
+    'mint' => dark ? const Color(0xFF294A38) : const Color(0xFFDDF6E9),
+    'sunset' => dark ? const Color(0xFF593A2C) : const Color(0xFFFFE5D6),
+    _ => dark ? const Color(0xFF553045) : const Color(0xFFFFDDE9),
+  };
+  Color get chatSentBubbleColor => sentBubbleFor(isDark);
+  Color receivedBubbleFor(bool dark) => switch (chatTheme) {
+    'lavender' => dark ? const Color(0xFF302A40) : const Color(0xFFF2EFFF),
+    'ocean' => dark ? const Color(0xFF253540) : const Color(0xFFEAF6FC),
+    'mint' => dark ? const Color(0xFF26382E) : const Color(0xFFEAF7F0),
+    'sunset' => dark ? const Color(0xFF3B2A21) : const Color(0xFFFFF0E8),
+    _ => dark ? const Color(0xFF382833) : const Color(0xFFFFF0F5),
+  };
+  Color get chatReceivedBubbleColor => receivedBubbleFor(isDark);
+  Color get chatBubbleTextColor => appTextColor;
+
   static const notificationNames = [
     'New Messages',
     'Message Previews',
@@ -21,15 +99,14 @@ class OurlyPreferences extends ChangeNotifier with WidgetsBindingObserver {
     'Class Reminders',
     'Note Alerts',
     'Shared Memories',
+    'Home Departure Alerts',
+    'Streak Alerts',
+    'Special Date Reminders',
+    'Milestone Reminders',
     'App Updates',
   ];
 
-  bool get isDark =>
-      themeMode == ThemeMode.dark ||
-      (themeMode == ThemeMode.system &&
-          WidgetsBinding.instance.platformDispatcher.platformBrightness ==
-              Brightness.dark);
-  Color get surface => isDark ? const Color(0xFF2B222D) : Colors.white;
+  Color get surface => appSurfaceColor;
   bool enabled(String name) => notifications[name] ?? true;
 
   @override
@@ -70,9 +147,115 @@ class OurlyPreferences extends ChangeNotifier with WidgetsBindingObserver {
     await _storage?.setBool('remember', value);
   }
 
+  String _chatKey(String uid, String coupleId, String setting) =>
+      'chat.$uid.$coupleId.$setting';
+
+  Future<void> loadChatAppearance(String userId, String coupleId) async {
+    final storage = _storage ?? await SharedPreferences.getInstance();
+    _storage = storage;
+    final globalTheme = storage.getString('appTheme.$userId');
+    final legacyTheme = storage.getString(_chatKey(userId, coupleId, 'theme'));
+    if (chatThemes.containsKey(globalTheme)) {
+      chatTheme = globalTheme!;
+    } else if (chatThemes.containsKey(legacyTheme)) {
+      chatTheme = legacyTheme!;
+      await storage.setString('appTheme.$userId', chatTheme);
+    } else {
+      chatTheme = 'ourly';
+      await storage.setString('appTheme.$userId', chatTheme);
+    }
+    chatWallpaperPath = storage.getString(
+      _chatKey(userId, coupleId, 'wallpaper'),
+    );
+    chatWallpaperDim =
+        storage.getDouble(_chatKey(userId, coupleId, 'dim')) ?? 0;
+    chatWallpaperBlur =
+        storage.getDouble(_chatKey(userId, coupleId, 'blur')) ?? 0;
+    chatFontFamily =
+        storage.getString(_chatKey(userId, coupleId, 'font')) ?? 'system';
+    notifyListeners();
+  }
+
+  Future<void> setChatTheme(
+    String userId,
+    String coupleId,
+    String value,
+  ) async {
+    if (!chatThemes.containsKey(value)) {
+      throw ArgumentError.value(value, 'value', 'Unknown chat theme');
+    }
+    chatTheme = value;
+    notifyListeners();
+    await _storage?.setString('appTheme.$userId', value);
+  }
+
+  Future<void> setChatWallpaper(
+    String userId,
+    String coupleId,
+    String? path,
+  ) async {
+    chatWallpaperPath = path;
+    notifyListeners();
+    final key = _chatKey(userId, coupleId, 'wallpaper');
+    if (path == null) {
+      await _storage?.remove(key);
+    } else {
+      await _storage?.setString(key, path);
+    }
+  }
+
+  Future<void> setChatWallpaperEffects(
+    String userId,
+    String coupleId, {
+    required double dim,
+    required double blur,
+  }) async {
+    chatWallpaperDim = dim.clamp(0, 0.7).toDouble();
+    chatWallpaperBlur = blur.clamp(0, 12).toDouble();
+    notifyListeners();
+    await _storage?.setDouble(
+      _chatKey(userId, coupleId, 'dim'),
+      chatWallpaperDim,
+    );
+    await _storage?.setDouble(
+      _chatKey(userId, coupleId, 'blur'),
+      chatWallpaperBlur,
+    );
+  }
+
+  Future<void> setChatFont(String userId, String coupleId, String value) async {
+    if (!['system', 'serif', 'rounded', 'monospace'].contains(value)) {
+      throw ArgumentError.value(value, 'value', 'Unknown chat font');
+    }
+    chatFontFamily = value;
+    notifyListeners();
+    await _storage?.setString(_chatKey(userId, coupleId, 'font'), value);
+  }
+
+  Future<void> resetChatAppearance(String userId, String coupleId) async {
+    for (final setting in ['wallpaper', 'dim', 'blur', 'font']) {
+      await _storage?.remove(_chatKey(userId, coupleId, setting));
+    }
+    await _storage?.setString('appTheme.$userId', 'ourly');
+    await _storage?.remove(_chatKey(userId, coupleId, 'theme'));
+    chatTheme = 'ourly';
+    chatWallpaperPath = null;
+    chatWallpaperDim = 0;
+    chatWallpaperBlur = 0;
+    chatFontFamily = 'system';
+    notifyListeners();
+  }
+
   void loadUser(String? value) {
     uid = value;
     notifications.clear();
+    reminderLeadMinutes = {1440};
+    recentEmojis = [];
+    favoriteEmojis = {};
+    final savedTheme = value == null
+        ? null
+        : _storage?.getString('appTheme.$value');
+    chatTheme = chatThemes.containsKey(savedTheme) ? savedTheme! : 'ourly';
     final saved = value == null
         ? null
         : _storage?.getString('notifications.$value');
@@ -86,7 +269,47 @@ class OurlyPreferences extends ChangeNotifier with WidgetsBindingObserver {
         notifications.clear();
       }
     }
+    final savedLeads = value == null
+        ? null
+        : _storage?.getStringList('reminderLeads.$value');
+    if (savedLeads != null) {
+      final parsed = savedLeads
+          .map(int.tryParse)
+          .whereType<int>()
+          .where((value) => const [0, 60, 1440, 10080].contains(value))
+          .toSet();
+      if (parsed.isNotEmpty) reminderLeadMinutes = parsed;
+    }
+    if (value != null) {
+      recentEmojis = _readEmojiList(
+        _storage?.getStringList('emoji.$value.recent'),
+      );
+      favoriteEmojis = _readEmojiList(
+        _storage?.getStringList('emoji.$value.favorites'),
+      ).toSet();
+    }
     notifyListeners();
+  }
+
+  List<String> _readEmojiList(List<String>? values) =>
+      (values ?? []).where((emoji) => emoji.runes.length <= 8).toList();
+
+  Future<void> addRecentEmoji(String userId, String emoji) async {
+    recentEmojis = [
+      emoji,
+      ...recentEmojis.where((value) => value != emoji),
+    ].take(24).toList();
+    notifyListeners();
+    await _storage?.setStringList('emoji.$userId.recent', recentEmojis);
+  }
+
+  Future<void> toggleFavoriteEmoji(String userId, String emoji) async {
+    if (!favoriteEmojis.add(emoji)) favoriteEmojis.remove(emoji);
+    notifyListeners();
+    await _storage?.setStringList(
+      'emoji.$userId.favorites',
+      favoriteEmojis.toList(),
+    );
   }
 
   Future<void> setNotification(String name, bool value) async {
@@ -97,6 +320,19 @@ class OurlyPreferences extends ChangeNotifier with WidgetsBindingObserver {
       await _storage?.setString(
         'notifications.$uid',
         jsonEncode(notifications),
+      );
+    }
+  }
+
+  Future<void> toggleReminderLead(int minutes) async {
+    if (!const [0, 60, 1440, 10080].contains(minutes)) return;
+    if (!reminderLeadMinutes.add(minutes)) reminderLeadMinutes.remove(minutes);
+    if (reminderLeadMinutes.isEmpty) reminderLeadMinutes.add(1440);
+    notifyListeners();
+    if (uid != null) {
+      await _storage?.setStringList(
+        'reminderLeads.$uid',
+        reminderLeadMinutes.map((value) => '$value').toList(),
       );
     }
   }
@@ -262,6 +498,7 @@ const _filipino = {
   'Class Reminders': 'Mga Paalala sa Klase',
   'Note Alerts': 'Mga Abiso sa Tala',
   'Shared Memories': 'Mga Ibinahaging Alaala',
+  'Streak Alerts': 'Mga Abiso sa Streak',
   'App Updates': 'Mga Update ng App',
   'Our live map': 'Ang ating live map',
   'Share my location': 'Ibahagi ang lokasyon ko',

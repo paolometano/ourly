@@ -1,5 +1,10 @@
 # Delivery validation
 
+> Historical record from the earlier Supabase implementation. Its “private
+> photo access” checks do not describe the current Firebase/Cloudinary app.
+> Current Cloudinary delivery URLs are public; see
+> [Build 7 MVR readiness](BUILD7_MVR_READINESS.md).
+
 Checked on 18 October 2026.
 
 ## Passed

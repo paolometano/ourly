@@ -7,63 +7,82 @@ const {getMessaging} = require('firebase-admin/messaging');
 const {onCall, HttpsError} = require('firebase-functions/v2/https');
 const {onDocumentCreated} = require('firebase-functions/v2/firestore');
 const {onSchedule} = require('firebase-functions/v2/scheduler');
-const {notificationFor} = require('./notification_policy');
+const {
+  notificationFor,
+  notificationIdFor,
+  claimNotificationDelivery,
+  buildFcmMessage,
+} = require('./notification_policy');
 initializeApp();
 const db = getFirestore();
 const region = 'asia-southeast1';
-
-// Invite knowledge is checked on the server so non-members never need access
-// to a couple document containing the current invitation code or member IDs.
-exports.joinOurlyCouple = onCall({region, maxInstances: 3}, async (request) => {
-  if (!request.auth) throw new HttpsError('unauthenticated', 'Sign in before joining a space.');
-  const code = String(request.data?.code || '').trim().toUpperCase();
-  if (!/^[A-Z0-9]{8}$/.test(code)) throw new HttpsError('invalid-argument', 'Enter the eight-character invitation code.');
-  const uid = request.auth.uid;
-  await db.runTransaction(async (tx) => {
-    const inviteRef = db.doc(`invites/${code}`);
-    const userRef = db.doc(`users/${uid}`);
-    const invite = await tx.get(inviteRef);
-    const user = await tx.get(userRef);
-    if (!invite.exists || typeof invite.get('coupleId') !== 'string') throw new HttpsError('not-found', 'This invitation is unavailable.');
-    const coupleRef = db.doc(`couples/${invite.get('coupleId')}`);
-    const couple = await tx.get(coupleRef);
-    const members = couple.get('memberIds') || [];
-    if (user.get('coupleId') || !couple.exists || members.length !== 1 || members.includes(uid) || couple.get('inviteCode') !== code) {
-      throw new HttpsError('failed-precondition', 'This invitation is no longer available or your account is already paired.');
-    }
-    tx.update(coupleRef, {memberIds: [...members, uid]});
-    tx.set(userRef, {coupleId: couple.id}, {merge: true});
-    tx.delete(inviteRef);
-  });
-  return {joined: true};
-});
 
 async function notifyMembers(cid, kind, data, {reminder = false, eventId = ''} = {}) {
   const couple = await db.doc(`couples/${cid}`).get();
   const members = couple.get('memberIds') || [];
   const actor = data.senderId || data.authorId;
+  const sender = actor ? await db.doc(`couples/${cid}/profiles/${actor}`).get() : null;
   for (const uid of members) {
-    if (!reminder && uid === actor) continue;
+    if (uid === actor) continue;
     const ref = db.doc(`users/${uid}`);
     const user = await ref.get();
     if (!user.exists) continue;
     const payload = notificationFor(kind, data, user.get('notificationPreferences') || {}, reminder);
+    if (payload && kind === 'messages' && sender?.get('name')) {
+      payload.title = String(sender.get('name')).slice(0, 60);
+    }
+    if (!payload) continue;
+    const notificationId = notificationIdFor(eventId);
+    const notificationRef = ref.collection('notifications').doc(notificationId);
+    const notification = {
+      title: String(payload.title).slice(0, 120),
+      body: String(payload.body).slice(0, 160),
+      type: kind,
+      category: String(data.category || ''),
+      coupleId: cid,
+      eventId,
+      createdAt: FieldValue.serverTimestamp(),
+      readAt: null,
+    };
+    const shouldDeliver = await db.runTransaction((transaction) =>
+      claimNotificationDelivery(
+        transaction,
+        notificationRef,
+        notification,
+      ));
+    if (!shouldDeliver) continue;
     const tokens = [...new Set((user.get('fcmTokens') || []).filter((token) => typeof token === 'string'))].slice(0, 500);
-    if (!payload || !tokens.length) continue;
-    // Data-only delivery lets the client enforce privacy and current-account checks
-    // in both foreground and background instead of letting the OS display raw text.
-    const response = await getMessaging().sendEachForMulticast({
+    if (!tokens.length) {
+      await notificationRef.update({
+        deliveryState: 'skipped',
+        deliveryLeaseUntil: FieldValue.delete(),
+      });
+      continue;
+    }
+    const response = await getMessaging().sendEachForMulticast(buildFcmMessage(
       tokens,
-      data: {...payload, type: kind, category: String(data.category || ''), recipientUid: uid, eventId},
-      android: {priority: 'high'},
-      apns: {headers: {'apns-priority': '5'}, payload: {aps: {contentAvailable: true}}},
-    });
+      payload,
+      {
+        category: data.category,
+        coupleId: cid,
+        eventId,
+        notificationId,
+        recipientUid: uid,
+        senderUid: actor,
+        type: kind,
+      },
+    ));
     const invalid = tokens.filter((_, index) => ['messaging/registration-token-not-registered', 'messaging/invalid-registration-token']
       .includes(response.responses[index].error?.code));
     if (invalid.length) await ref.update({fcmTokens: FieldValue.arrayRemove(...invalid)});
     const temporaryFailure = response.responses.find((item) => item.error &&
       !['messaging/registration-token-not-registered', 'messaging/invalid-registration-token'].includes(item.error.code));
     if (temporaryFailure) throw temporaryFailure.error;
+    await notificationRef.update({
+      deliveryState: 'sent',
+      deliveredAt: FieldValue.serverTimestamp(),
+      deliveryLeaseUntil: FieldValue.delete(),
+    });
   }
 }
 
@@ -72,7 +91,21 @@ exports.notifyPartner = onDocumentCreated({
 }, async (event) => {
   const {cid, kind} = event.params;
   if (!['messages', 'plans', 'notes', 'memories'].includes(kind) || !event.data) return;
-  await notifyMembers(cid, kind, event.data.data(), {eventId: `${cid}/${kind}/${event.params.id}`});
+  const data = event.data.data();
+  await notifyMembers(cid, kind, data, {eventId: `${cid}/${kind}/${event.params.id}`});
+});
+
+exports.notifyPartnerHomeDeparture = onDocumentCreated({
+  document: 'couples/{cid}/homeDepartures/{id}', region, retry: true, maxInstances: 3,
+}, async (event) => {
+  if (!event.data) return;
+  const {cid} = event.params;
+  const data = event.data.data();
+  if (data.transition !== 'exit' || typeof data.uid !== 'string') return;
+  await notifyMembers(cid, 'departure', {
+    ...data,
+    senderId: data.uid,
+  }, {eventId: `${cid}/homeDepartures/${event.params.id}`});
 });
 
 exports.sendPlanReminders = onSchedule({schedule: '* * * * *', region, timeZone: 'Asia/Manila', maxInstances: 1}, async () => {

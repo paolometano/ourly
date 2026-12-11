@@ -4,6 +4,7 @@
  * See docs/DEPLOYMENT.md, section "Create a release signing key".
  */
 import java.util.Properties
+import java.util.Base64
 
 plugins {
     id("com.android.application")
@@ -88,4 +89,36 @@ if (!hasReleaseKey) {
 
 dependencies {
     coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
+    implementation(platform("com.google.firebase:firebase-bom:35.0.0"))
+    implementation("com.google.firebase:firebase-auth")
+    implementation("com.google.firebase:firebase-firestore")
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+}
+
+// Flutter encodes --dart-define values into the Gradle `dart-defines`
+// property. Fail release builds early instead of producing an APK whose map
+// can never initialize. The public Mapbox token is never written to source.
+gradle.taskGraph.whenReady {
+    val buildingRelease = allTasks.any {
+        it.project == project && it.name.contains("release", ignoreCase = true)
+    }
+    if (buildingRelease) {
+        val definitions = (project.findProperty("dart-defines") as String?)
+            ?.split(',')
+            ?.mapNotNull { encoded ->
+                runCatching { String(Base64.getDecoder().decode(encoded)) }.getOrNull()
+            }
+            .orEmpty()
+        val mapboxToken = definitions
+            .firstOrNull { it.startsWith("MAPBOX_ACCESS_TOKEN=") }
+            ?.substringAfter('=')
+            ?.trim()
+        if (mapboxToken.isNullOrEmpty()) {
+            throw GradleException(
+                "Release build blocked: pass a public Mapbox token with " +
+                    "--dart-define=MAPBOX_ACCESS_TOKEN=<token>."
+            )
+        }
+    }
 }

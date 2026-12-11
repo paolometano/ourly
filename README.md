@@ -1,9 +1,13 @@
 # Ourly
 
-A private shared space for two people: love notes, photo memories, plans, and an
-end-to-end encrypted chat. Android app built with Flutter, backed by Supabase
-(Postgres, Auth, Storage, Realtime, Edge Functions) and Firebase Cloud Messaging
-for closed-app alerts.
+The current Android app (`lib/main.dart` → `lib/ourly_firebase_app.dart`) uses
+Firebase Auth, Cloud Firestore, FCM and Cloudinary. See
+[Ourly V2 implementation, deployment and testing](docs/OURLY_V2.md).
+Legacy Supabase files remain in the repository for migration history, but they
+do not describe the current Flutter entry point. The active chat stores
+couple-authorized plaintext in Cloud Firestore; it is **not end-to-end
+encrypted**. Media currently uses a public Cloudinary delivery/upload model and
+must not be described as private authenticated storage.
 
 ## Project layout
 
@@ -41,13 +45,9 @@ npm install --prefix tools && npm test --prefix tools   # database tests
 flutter run                                             # connected Android device
 ```
 
-The app talks to the Supabase project in `lib/config/supabase_config.dart`.
-Point it at another project without editing code:
-
-```bash
-flutter run --dart-define=SUPABASE_URL=https://<ref>.supabase.co \
-            --dart-define=SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
-```
+The active Firebase project is selected by `firebase_options.dart`,
+`google-services.json`, and `.firebaserc`. Never deploy rules or backend code
+without confirming the intended project first.
 
 ## Releasing
 
@@ -58,9 +58,9 @@ settings, signing key, Firebase push, building, publishing, updates, rollback).
 
 - **Accounts:** email + password; signup is confirmed with a code typed into the app.
 - **Pairing:** one partner creates the space and shares a code; the other joins.
-- **Shared content:** notes, memories (private photos), plans; 30 items per page.
-- **Chat:** encrypted on the device; the server only stores ciphertext
-  ([protocol](docs/CHAT_PROTOCOL.md)). Private keys never leave the phone and
-  cannot be recovered after reinstalling.
+- **Shared content:** notes, memories, and plans; 30 items per page. Cloudinary
+  media delivery URLs are public: anyone who obtains a URL can view that asset.
+- **Chat:** plaintext Firestore documents protected by authentication and
+  active-couple Security Rules; not end-to-end encrypted.
 - **Alerts:** in-app inbox plus optional push (generic text only).
 - **Updates:** the app checks the `app_config` table and can prompt or require an update.

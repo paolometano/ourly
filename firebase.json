@@ -20,7 +20,7 @@
     }
   },
   "firestore": {
-    "rules": "firestore.rules",
+    "rules": "firestore.production.rules",
     "indexes": "firestore.indexes.json"
   },
   "functions": [
@@ -42,10 +42,18 @@
       "port": 9099
     },
     "firestore": {
-      "port": 8080
+      "port": 8085
     },
     "ui": {
       "enabled": false
     }
+  },
+  "hosting": {
+    "public": "updates",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ]
   }
 }

@@ -1,17 +1,24 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/widgets.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:timezone/data/latest.dart' as tz_data;
+import 'package:timezone/timezone.dart' as tz;
 
 import 'ourly_preferences.dart';
 
 @pragma('vm:entry-point')
 Future<void> ourlyFirebaseBackgroundHandler(RemoteMessage message) async {
   await Firebase.initializeApp();
+  if (message.notification != null) return;
   await OurlyPreferences.instance.initialize(observeBrightness: false);
   final uid = FirebaseAuth.instance.currentUser?.uid;
   OurlyPreferences.instance.loadUser(uid);
@@ -25,7 +32,49 @@ String notificationPreferenceFor(Map<String, dynamic> data) =>
         data['category'] == 'Class' ? 'Class Reminders' : 'Plan Reminders',
       'note' || 'notes' => 'Note Alerts',
       'memory' || 'memories' => 'Shared Memories',
+      'distance' || 'departure' => 'Home Departure Alerts',
       _ => 'App Updates',
+    };
+
+/// Stable across Dart isolates and launches, so retried pushes replace the same
+/// Android notification rather than producing multiple tray entries.
+int ourlyNotificationId(String event) {
+  var hash = 2166136261;
+  for (final unit in event.codeUnits) {
+    hash = ((hash ^ unit) * 16777619) & 0x7fffffff;
+  }
+  return hash;
+}
+
+String? unreadNotificationBadgeLabel(int count) {
+  if (count <= 0) return null;
+  return count > 9 ? '9+' : '$count';
+}
+
+int notificationTabForType(String? type) => switch (type) {
+  'chat' || 'message' || 'messages' => 1,
+  'plan' || 'plans' => 2,
+  'note' || 'notes' => 3,
+  'memory' || 'memories' => 4,
+  'distance' || 'departure' => 0,
+  _ => 0,
+};
+
+String? notificationTypeForTab(int tab) => switch (tab) {
+  1 => 'messages',
+  2 => 'plans',
+  3 => 'notes',
+  4 => 'memories',
+  _ => null,
+};
+
+bool notificationTypesMatch(Object? actual, String expected) =>
+    switch (actual) {
+      'chat' || 'message' || 'messages' => expected == 'messages',
+      'plan' || 'plans' => expected == 'plans',
+      'note' || 'notes' => expected == 'notes',
+      'memory' || 'memories' => expected == 'memories',
+      _ => false,
     };
 
 /// FCM receiver and token registration. Sending push messages requires a trusted backend.
@@ -34,12 +83,22 @@ class OurlyNotifications with WidgetsBindingObserver {
   static final instance = OurlyNotifications._();
 
   final selectedTab = ValueNotifier<int?>(null);
+  final distanceRequested = ValueNotifier<int>(0);
+  final unreadCount = ValueNotifier<int>(0);
   final _local = FlutterLocalNotificationsPlugin();
   final _messaging = FirebaseMessaging.instance;
+  static const _workerUrl = String.fromEnvironment(
+    'OURLY_NOTIFICATION_WORKER_URL',
+    defaultValue:
+        'https://ourly-notifications.paomedelmetano.workers.dev/deliver',
+  );
+  static const _webVapidKey = String.fromEnvironment('FIREBASE_WEB_VAPID_KEY');
   StreamSubscription<String>? _tokenSubscription;
   StreamSubscription<User?>? _authSubscription;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>?
   _preferenceSubscription;
+  StreamSubscription<QuerySnapshot<Map<String, dynamic>>>?
+  _unreadNotificationsSubscription;
   String? _activeUid;
   String? _registeredToken;
   bool _initialized = false;
@@ -51,6 +110,10 @@ class OurlyNotifications with WidgetsBindingObserver {
       <StreamSubscription<QuerySnapshot<Map<String, dynamic>>>>[];
   final _displayedEvents = <String>{};
   String? _watchedCouple;
+  String? _activeChatCoupleId;
+  bool _activeChatAtLatest = false;
+  int _watchGeneration = 0;
+  Map<String, dynamic>? _pendingRoute;
 
   Future<void> _initializeLocal() async {
     if (_localReady) return;
@@ -64,12 +127,13 @@ class OurlyNotifications with WidgetsBindingObserver {
   }
 
   Future<void> _configureLocal() async {
+    tz_data.initializeTimeZones();
     await _local.initialize(
       settings: const InitializationSettings(
         android: AndroidInitializationSettings('ic_notification'),
       ),
       onDidReceiveNotificationResponse: (response) =>
-          _openTab(response.payload),
+          _openPayload(response.payload),
     );
     await _local
         .resolvePlatformSpecificImplementation<
@@ -78,33 +142,96 @@ class OurlyNotifications with WidgetsBindingObserver {
         ?.createNotificationChannel(_channel);
   }
 
+  Future<void> scheduleSmartReminder({
+    required String eventKey,
+    required DateTime scheduledAt,
+    required String title,
+    required String body,
+    required String type,
+    required String coupleId,
+  }) async {
+    if (scheduledAt.isBefore(DateTime.now())) return;
+    await _initializeLocal();
+    await _local.zonedSchedule(
+      id: ourlyNotificationId(eventKey),
+      title: title,
+      body: body,
+      scheduledDate: tz.TZDateTime.from(scheduledAt.toUtc(), tz.UTC),
+      notificationDetails: const NotificationDetails(
+        android: AndroidNotificationDetails(
+          'ourly_reminders',
+          'Ourly reminders',
+          channelDescription: 'Plans, notes, special dates and milestones',
+          importance: Importance.high,
+          priority: Priority.high,
+          onlyAlertOnce: true,
+          icon: 'ic_notification',
+        ),
+      ),
+      androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+      payload: jsonEncode({
+        'type': type,
+        'coupleId': coupleId,
+        'eventId': eventKey,
+      }),
+    );
+  }
+
+  Future<void> cancelSmartReminder(String eventKey) async {
+    await _initializeLocal();
+    await _local.cancel(id: ourlyNotificationId(eventKey));
+  }
+
   Future<void> displayMessage(RemoteMessage message) async {
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null ||
+        message.data['senderUid'] == uid ||
         (message.data['recipientUid'] != null &&
             message.data['recipientUid'] != uid))
       return;
     final preferences = OurlyPreferences.instance;
     if (!preferences.enabled(notificationPreferenceFor(message.data))) return;
     final eventId = message.data['eventId'] as String?;
+    final isMessage = notificationPreferenceFor(message.data) == 'New Messages';
+    final coupleId = message.data['coupleId'];
+    if (isMessage &&
+        coupleId is String &&
+        _activeChatCoupleId == coupleId &&
+        _activeChatAtLatest &&
+        (WidgetsBinding.instance.lifecycleState == null ||
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed)) {
+      final notificationId = message.data['notificationId'];
+      if (eventId != null && notificationId is String) {
+        await dismissChatNotificationIfRead(
+          uid: uid,
+          coupleId: coupleId,
+          eventId: eventId,
+          notificationId: notificationId,
+        );
+      }
+      return;
+    }
     if (eventId != null && !_displayedEvents.add(eventId)) return;
     try {
+      final storage = await SharedPreferences.getInstance();
+      await storage.reload();
+      final recent =
+          storage.getStringList('notificationEvents.$uid') ?? <String>[];
+      if (eventId != null && recent.contains(eventId)) return;
       await _initializeLocal();
       if (FirebaseAuth.instance.currentUser?.uid != uid) return;
-      final isMessage =
-          notificationPreferenceFor(message.data) == 'New Messages';
       final body = isMessage && !preferences.enabled('Message Previews')
           ? 'Open Ourly to read your partner’s message.'
           : message.notification?.body ??
                 message.data['body'] ??
                 'You have a new update';
       await _local.show(
-        id:
-            (message.data['eventId']?.hashCode ??
-                    message.messageId?.hashCode ??
-                    DateTime.now().millisecondsSinceEpoch)
-                .abs()
-                .remainder(2147483647),
+        id: ourlyNotificationId(
+          eventId ??
+              message.messageId ??
+              DateTime.now().microsecondsSinceEpoch.toString(),
+        ),
         title: message.notification?.title ?? message.data['title'] ?? 'Ourly',
         body: body,
         notificationDetails: const NotificationDetails(
@@ -115,17 +242,141 @@ class OurlyNotifications with WidgetsBindingObserver {
                 'Messages, plans, notes and memories from your partner',
             importance: Importance.high,
             priority: Priority.high,
+            onlyAlertOnce: true,
             icon: 'ic_notification',
           ),
         ),
-        payload: message.data['type'] ?? 'messages',
+        payload: jsonEncode({
+          'type': message.data['type'] ?? 'messages',
+          'recipientUid': uid,
+          'coupleId': message.data['coupleId'],
+          'notificationId': message.data['notificationId'],
+        }),
       );
+      if (eventId != null) {
+        recent.add(eventId);
+        await storage.setStringList(
+          'notificationEvents.$uid',
+          recent.skip(recent.length > 200 ? recent.length - 200 : 0).toList(),
+        );
+      }
       if (_displayedEvents.length > 200)
         _displayedEvents.remove(_displayedEvents.first);
     } catch (_) {
       if (eventId != null) _displayedEvents.remove(eventId);
       rethrow;
     }
+  }
+
+  void setActiveChat(String? coupleId, {bool atLatest = false}) {
+    _activeChatCoupleId = coupleId;
+    _activeChatAtLatest = coupleId != null && atLatest;
+  }
+
+  Future<void> cancelChatNotification(String eventId, {String? fcmTag}) async {
+    await _initializeLocal();
+    await _local.cancel(id: ourlyNotificationId(eventId));
+    if (defaultTargetPlatform == TargetPlatform.android &&
+        fcmTag != null &&
+        RegExp(r'^[a-f0-9]{64}$').hasMatch(fcmTag)) {
+      // FCM posts tagged notifications with Android ID 0.
+      await _local.cancel(id: 0, tag: fcmTag);
+    }
+  }
+
+  Future<void> dismissReadChatNotifications({
+    required String uid,
+    required String coupleId,
+  }) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid) return;
+    final notifications = FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('notifications');
+    final prefix = '$coupleId/messages/';
+    DocumentSnapshot<Map<String, dynamic>>? cursor;
+    var hasMore = true;
+    while (hasMore) {
+      if (FirebaseAuth.instance.currentUser?.uid != uid) return;
+      Query<Map<String, dynamic>> query = notifications
+          .where('readAt', isNull: true)
+          .limit(100);
+      if (cursor != null) query = query.startAfterDocument(cursor);
+      final page = await query.get();
+      if (page.docs.isEmpty) return;
+      final batch = FirebaseFirestore.instance.batch();
+      var changed = 0;
+      for (final notification in page.docs) {
+        final data = notification.data();
+        final eventId = data['eventId'];
+        if (data['type'] != 'messages' ||
+            data['coupleId'] != coupleId ||
+            eventId is! String ||
+            !eventId.startsWith(prefix)) {
+          continue;
+        }
+        await cancelChatNotification(eventId, fcmTag: notification.id);
+        batch.update(notification.reference, {
+          'readAt': FieldValue.serverTimestamp(),
+        });
+        changed++;
+      }
+      if (changed > 0) await batch.commit();
+      cursor = page.docs.last;
+      hasMore = page.docs.length == 100;
+    }
+  }
+
+  Future<void> dismissChatNotificationIfRead({
+    required String uid,
+    required String coupleId,
+    required String eventId,
+    required String notificationId,
+  }) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(notificationId)) {
+      return;
+    }
+    final prefix = '$coupleId/messages/';
+    if (!eventId.startsWith(prefix) || eventId.length == prefix.length) return;
+    final notificationRef = FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('notifications')
+        .doc(notificationId);
+    final messageRef = FirebaseFirestore.instance
+        .collection('couples')
+        .doc(coupleId)
+        .collection('messages')
+        .doc(eventId.substring(prefix.length));
+    final readRef = FirebaseFirestore.instance
+        .collection('couples')
+        .doc(coupleId)
+        .collection('reads')
+        .doc(uid);
+    final notification = await notificationRef.get();
+    final data = notification.data();
+    if (!notification.exists ||
+        data?['type'] != 'messages' ||
+        data?['coupleId'] != coupleId ||
+        data?['eventId'] != eventId) {
+      return;
+    }
+    if (data?['readAt'] == null) {
+      final messageAndRead = await Future.wait([
+        messageRef.get(),
+        readRef.get(),
+      ]);
+      final messageAt = messageAndRead[0].data()?['createdAt'];
+      final readAt = messageAndRead[1].data()?['readAt'];
+      if (messageAt is! Timestamp ||
+          readAt is! Timestamp ||
+          readAt.compareTo(messageAt) < 0) {
+        return;
+      }
+    }
+    await cancelChatNotification(eventId, fcmTag: notificationId);
+    await markNotificationRead(uid, notificationId);
   }
 
   Future<void> setPreference(String name, bool value) async {
@@ -139,6 +390,45 @@ class OurlyNotifications with WidgetsBindingObserver {
           'notificationPreferences': {name: value},
         }, SetOptions(merge: true))
         .timeout(const Duration(seconds: 15));
+  }
+
+  Future<void> requestDelivery({
+    required String coupleId,
+    required String kind,
+    required String documentId,
+  }) async {
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null ||
+        !['messages', 'plans', 'notes', 'memories'].contains(kind)) {
+      return;
+    }
+    try {
+      final token = await user.getIdToken();
+      if (token == null || FirebaseAuth.instance.currentUser?.uid != user.uid) {
+        return;
+      }
+      final result = await http
+          .post(
+            Uri.parse(_workerUrl),
+            headers: {
+              'Authorization': 'Bearer $token',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({
+              'coupleId': coupleId,
+              'kind': kind,
+              'documentId': documentId,
+            }),
+          )
+          .timeout(const Duration(seconds: 8));
+      if (result.statusCode < 200 || result.statusCode >= 300) {
+        debugPrint(
+          'Ourly notification delivery request returned HTTP ${result.statusCode}.',
+        );
+      }
+    } catch (error) {
+      debugPrint('Ourly notification delivery request failed: $error');
+    }
   }
 
   static const _channel = AndroidNotificationChannel(
@@ -162,7 +452,7 @@ class OurlyNotifications with WidgetsBindingObserver {
       }
     });
     _openedSubscription = FirebaseMessaging.onMessageOpenedApp.listen(
-      (message) => _openTab(message.data['type']),
+      (message) => unawaited(_routeNotification(message.data)),
     );
     // Admin SDK sendEachForMulticast requires registration tokens. In messaging
     // 17, onRegistered emits installation IDs, which are a different address.
@@ -181,9 +471,14 @@ class OurlyNotifications with WidgetsBindingObserver {
         registerForUser(user.uid);
       } else {
         _activeUid = null;
+        setActiveChat(null);
+        _pendingRoute = null;
+        unreadCount.value = 0;
         unawaited(_stopForegroundUpdates());
         _preferenceSubscription?.cancel();
         _preferenceSubscription = null;
+        _unreadNotificationsSubscription?.cancel();
+        _unreadNotificationsSubscription = null;
         OurlyPreferences.instance.loadUser(null);
         unawaited(
           _local.cancelAll().catchError((Object error) {
@@ -195,10 +490,10 @@ class OurlyNotifications with WidgetsBindingObserver {
     try {
       await _initializeLocal();
       final initial = await _messaging.getInitialMessage();
-      if (initial != null) _openTab(initial.data['type']);
+      if (initial != null) await _routeNotification(initial.data);
       final launch = await _local.getNotificationAppLaunchDetails();
       if (launch?.didNotificationLaunchApp == true) {
-        _openTab(launch?.notificationResponse?.payload);
+        _openPayload(launch?.notificationResponse?.payload);
       }
     } catch (error) {
       debugPrint('Ourly notification launch setup failed: $error');
@@ -213,9 +508,11 @@ class OurlyNotifications with WidgetsBindingObserver {
     await _preferenceSubscription?.cancel();
     await _messageSubscription?.cancel();
     await _openedSubscription?.cancel();
+    await _unreadNotificationsSubscription?.cancel();
     _tokenSubscription = null;
     _authSubscription = null;
     _preferenceSubscription = null;
+    _unreadNotificationsSubscription = null;
     _activeUid = null;
     _initialized = false;
   }
@@ -229,13 +526,52 @@ class OurlyNotifications with WidgetsBindingObserver {
   }
 
   void _openTab(String? type) {
-    selectedTab.value = switch (type) {
-      'chat' || 'message' || 'messages' => 1,
-      'plan' || 'plans' => 2,
-      'note' || 'notes' => 3,
-      'memory' || 'memories' => 4,
-      _ => 0,
-    };
+    selectedTab.value = notificationTabForType(type);
+    if (type == 'distance' || type == 'departure') {
+      distanceRequested.value++;
+    }
+  }
+
+  void _openPayload(String? payload) {
+    if (payload == null) return;
+    try {
+      final data = jsonDecode(payload);
+      if (data is Map<String, dynamic>) unawaited(_routeNotification(data));
+    } catch (_) {
+      // Notifications created by the previous app version used a plain type.
+      if (FirebaseAuth.instance.currentUser != null) _openTab(payload);
+    }
+  }
+
+  Future<void> _routeNotification(Map<String, dynamic> data) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null) {
+      _pendingRoute = Map<String, dynamic>.from(data);
+      return;
+    }
+    if (data['recipientUid'] != null && data['recipientUid'] != uid) return;
+    try {
+      if (data['coupleId'] is String) {
+        final profile = await FirebaseFirestore.instance
+            .collection('users')
+            .doc(uid)
+            .get();
+        if (profile.data()?['coupleId'] != data['coupleId']) return;
+      }
+      if (FirebaseAuth.instance.currentUser?.uid != uid) return;
+      final notificationId = data['notificationId'];
+      if (notificationId is String) {
+        try {
+          await markNotificationRead(uid, notificationId);
+        } catch (error) {
+          debugPrint('Ourly notification read update failed: $error');
+        }
+      }
+      if (FirebaseAuth.instance.currentUser?.uid == uid)
+        _openTab(data['type'] as String?);
+    } catch (error) {
+      debugPrint('Ourly notification routing failed: $error');
+    }
   }
 
   Future<void> registerForUser(String uid) async {
@@ -245,7 +581,23 @@ class OurlyNotifications with WidgetsBindingObserver {
       if (_activeUid != uid) {
         _displayedEvents.clear();
         _activeUid = uid;
+        setActiveChat(null);
         await _preferenceSubscription?.cancel();
+        await _unreadNotificationsSubscription?.cancel();
+        unreadCount.value = 0;
+        _unreadNotificationsSubscription = FirebaseFirestore.instance
+            .collection('users')
+            .doc(uid)
+            .collection('notifications')
+            .where('readAt', isNull: true)
+            .limit(10)
+            .snapshots()
+            .listen(
+              (snapshot) => unreadCount.value = snapshot.docs.length,
+              onError: (Object error) => debugPrint(
+                'Ourly unread notification updates failed: $error',
+              ),
+            );
         _preferenceSubscription = FirebaseFirestore.instance
             .collection('users')
             .doc(uid)
@@ -261,21 +613,37 @@ class OurlyNotifications with WidgetsBindingObserver {
                     OurlyPreferences.instance.uid == uid &&
                     values is Map<String, dynamic>)
                   OurlyPreferences.instance.applyRemoteNotifications(values);
+                final pendingRoute = _pendingRoute;
+                if (_activeUid == uid && pendingRoute != null) {
+                  _pendingRoute = null;
+                  unawaited(_routeNotification(pendingRoute));
+                }
               },
               onError: (Object error) =>
                   debugPrint('Ourly notification preference sync: $error'),
             );
       }
-      await _messaging.requestPermission(alert: true, badge: true, sound: true);
+      final permission = await _messaging.getNotificationSettings();
+      if (permission.authorizationStatus == AuthorizationStatus.notDetermined) {
+        await _messaging.requestPermission(
+          alert: true,
+          badge: true,
+          sound: true,
+        );
+      }
       await _initializeLocal();
-      await _local
-          .resolvePlatformSpecificImplementation<
-            AndroidFlutterLocalNotificationsPlugin
-          >()
-          ?.requestNotificationsPermission();
+      if (kIsWeb && _webVapidKey.trim().isEmpty) {
+        debugPrint(
+          'Web push is not configured; provide FIREBASE_WEB_VAPID_KEY at build time.',
+        );
+        return;
+      }
       // Keep the token API while the backend uses Admin SDK token delivery.
       // ignore: deprecated_member_use
-      final token = await _messaging.getToken();
+      final token = await _messaging.getToken(
+        vapidKey: kIsWeb ? _webVapidKey : null,
+        serviceWorkerScriptPath: kIsWeb ? '/firebase-messaging-sw.js' : null,
+      );
       _registeredToken = token;
       if (token != null) await _saveToken(uid, token);
     } catch (e) {
@@ -292,7 +660,89 @@ class OurlyNotifications with WidgetsBindingObserver {
     }, SetOptions(merge: true));
   }
 
+  Future<void> markNotificationRead(String uid, String notificationId) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid ||
+        !RegExp(r'^[a-f0-9]{64}$').hasMatch(notificationId)) {
+      return;
+    }
+    final ref = FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('notifications')
+        .doc(notificationId);
+    await FirebaseFirestore.instance.runTransaction((transaction) async {
+      final snapshot = await transaction.get(ref);
+      if (!snapshot.exists || snapshot.data()?['readAt'] != null) return;
+      transaction.update(ref, {'readAt': FieldValue.serverTimestamp()});
+    });
+  }
+
+  Future<void> markAllNotificationsRead(String uid) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid) return;
+    final notifications = FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('notifications');
+    while (FirebaseAuth.instance.currentUser?.uid == uid) {
+      final unread = await notifications
+          .where('readAt', isNull: true)
+          .limit(100)
+          .get(const GetOptions(source: Source.server));
+      if (unread.docs.isEmpty) return;
+      final batch = FirebaseFirestore.instance.batch();
+      for (final notification in unread.docs) {
+        batch.update(notification.reference, {
+          'readAt': FieldValue.serverTimestamp(),
+        });
+      }
+      await batch.commit();
+      if (unread.docs.length < 100) return;
+    }
+  }
+
+  Future<void> markNotificationsReadForType(String uid, String type) async {
+    if (FirebaseAuth.instance.currentUser?.uid != uid ||
+        !const {'messages', 'plans', 'notes', 'memories'}.contains(type)) {
+      return;
+    }
+    final notifications = FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('notifications');
+    DocumentSnapshot<Map<String, dynamic>>? cursor;
+    while (FirebaseAuth.instance.currentUser?.uid == uid) {
+      Query<Map<String, dynamic>> query = notifications
+          .where('readAt', isNull: true)
+          .limit(100);
+      if (cursor != null) query = query.startAfterDocument(cursor);
+      final unread = await query.get(const GetOptions(source: Source.server));
+      if (unread.docs.isEmpty) return;
+      final batch = FirebaseFirestore.instance.batch();
+      var changed = 0;
+      for (final notification in unread.docs) {
+        final data = notification.data();
+        if (!notificationTypesMatch(data['type'], type)) continue;
+        final eventId = data['eventId'];
+        if (eventId is String && eventId.isNotEmpty) {
+          try {
+            await cancelChatNotification(eventId, fcmTag: notification.id);
+          } catch (error) {
+            debugPrint('Ourly notification dismissal failed: $error');
+          }
+        }
+        batch.update(notification.reference, {
+          'readAt': FieldValue.serverTimestamp(),
+        });
+        changed++;
+      }
+      if (changed > 0) await batch.commit();
+      if (unread.docs.length < 100) return;
+      cursor = unread.docs.last;
+    }
+  }
+
   Future<void> _stopForegroundUpdates() async {
+    _watchGeneration++;
     _watchedCouple = null;
     final previous = _contentSubscriptions.toList();
     _contentSubscriptions.clear();
@@ -300,8 +750,11 @@ class OurlyNotifications with WidgetsBindingObserver {
   }
 
   Future<void> _watchForegroundUpdates(String uid, String? cid) async {
-    await _stopForegroundUpdates();
-    if (cid == null || _activeUid != uid) return;
+    final stopping = _stopForegroundUpdates();
+    final generation = _watchGeneration;
+    await stopping;
+    if (cid == null || _activeUid != uid || generation != _watchGeneration)
+      return;
     _watchedCouple = cid;
     final since = Timestamp.now();
     for (final kind in ['messages', 'plans', 'notes', 'memories']) {
@@ -350,6 +803,7 @@ class OurlyNotifications with WidgetsBindingObserver {
                       RemoteMessage(
                         data: {
                           'recipientUid': uid,
+                          'coupleId': cid,
                           'type': kind,
                           'category': data['category'] ?? '',
                           'eventId': '$cid/$kind/${change.doc.id}',
@@ -375,8 +829,10 @@ class OurlyNotifications with WidgetsBindingObserver {
   Future<void> unregisterForUser(String uid) async {
     await _stopForegroundUpdates();
     await _preferenceSubscription?.cancel();
+    await _unreadNotificationsSubscription?.cancel();
     _preferenceSubscription = null;
     _activeUid = null;
+    unreadCount.value = 0;
     try {
       await _local.cancelAll();
       final token = _registeredToken;

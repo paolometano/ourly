@@ -45,15 +45,54 @@ void main() {
     );
   });
 
+  test('leap years and year boundaries use whole calendar days', () {
+    expect(
+      OurlyRelationship.daysTogether(
+        DateTime(2024, 2, 28),
+        now: DateTime.parse('2024-03-01T00:00:00+08:00'),
+      ),
+      2,
+    );
+    expect(
+      OurlyRelationship.daysTogether(
+        DateTime(2025, 12, 31),
+        now: DateTime.parse('2026-01-01T00:00:00+08:00'),
+      ),
+      1,
+    );
+  });
+
   test('stored anniversary round trips without using account creation', () {
     final day = DateTime(2025, 10, 2);
     final timestamp = OurlyRelationship.timestampForDay(day);
     expect(timestamp.toDate().toUtc(), DateTime.utc(2025, 10, 1, 16));
     expect(
-      OurlyRelationship.startDay({'relationshipStartDate': timestamp}),
+      OurlyRelationship.startDay({
+        'relationshipStartDate': timestamp,
+        'anniversaryConfirmed': true,
+      }),
       DateTime.utc(2025, 10, 2),
     );
     expect(OurlyRelationship.startDay({'createdAt': Timestamp.now()}), isNull);
+    expect(
+      OurlyRelationship.startDay({'relationshipStartDate': timestamp}),
+      isNull,
+    );
     expect(OurlyRelationship.startDay(null), isNull);
+  });
+
+  test('calendar duration handles month ends and leap anniversaries', () {
+    expect(
+      OurlyRelationship.duration(
+        DateTime.utc(2024, 1, 31),
+        now: DateTime.parse('2025-03-01T00:00:00+08:00'),
+      ).label,
+      '1 year, 1 month, 1 day',
+    );
+    final leap = OurlyRelationship.duration(
+      DateTime.utc(2024, 2, 29),
+      now: DateTime.parse('2025-02-28T12:00:00+08:00'),
+    );
+    expect((leap.years, leap.months, leap.days), (1, 0, 0));
   });
 }

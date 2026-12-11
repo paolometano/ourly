@@ -1,5 +1,11 @@
 # Ourly shared features upgrade
 
+> Historical instructions for the earlier Supabase implementation, not the
+> current Firebase Build 7 architecture. The private Supabase photo-storage
+> statements below do not describe current media access: Cloudinary delivery
+> URLs in the current app are public. See
+> [Build 7 MVR readiness](BUILD7_MVR_READINESS.md).
+
 ## Install the source
 
 1. Back up your existing project folder. Copy this archive's contents into your

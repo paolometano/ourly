@@ -17,6 +17,9 @@ subprojects {
 }
 subprojects {
     project.evaluationDependsOn(":app")
+    if (name == "mapbox_maps_flutter_mobile") {
+        pluginManager.apply("org.jetbrains.kotlin.android")
+    }
 }
 
 tasks.register<Delete>("clean") {

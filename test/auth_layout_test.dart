@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:our_app/ourly_firebase_app.dart';
 import 'package:our_app/services/ourly_preferences.dart';
+import 'package:our_app/services/ourly_updates.dart';
 
 class _SignedOutAuth extends FirebaseAuthPlatform {
   int authStreamCreations = 0;
@@ -47,7 +48,9 @@ class _SignedOutAuth extends FirebaseAuthPlatform {
 }
 
 Future<void> openLogin(WidgetTester tester) async {
-  await tester.pumpWidget(const OurlyApp());
+  await tester.pumpWidget(
+    OurlyApp(updateService: OurlyUpdateService(manifestUrl: '')),
+  );
   await tester.pump(const Duration(milliseconds: 1800));
   await tester.pumpAndSettle();
   expect(find.text('Get Started'), findsOneWidget);

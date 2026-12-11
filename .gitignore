@@ -77,4 +77,42 @@ runtime_error.txt
 *.p12
 *.p8
 *credentials*.json
+# Firebase and Cloudflare local state
+.firebase/
+.wrangler/
 
+# Local IDE settings
+.vscode/
+
+# APK builds and backups
+*.apk
+*.apk.backup-*
+
+# Debug and diagnostic files
+*_error_log.txt
+*_errors.txt
+*_debug.txt
+failed_tests_only.txt
+test_failures.txt
+build8-rules-diff.txt
+
+# Temporary diagnostic files
+docs/*.err
+*_error.txt
+*_error_log.txt
+*_errors.txt
+*_log.txt
+gif_upload_error.txt
+
+# Local Firebase backup
+e.json .firebase.before-build8.json
+# Temporary diagnostic files
+docs/*.err
+*_error.txt
+*_error_log.txt
+*_errors.txt
+*_log.txt
+gif_upload_error.txt
+e.json .firebase.before-build8.json
+
+/BUILD8_PROPOSED_FIRESTORE.rules*

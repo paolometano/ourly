@@ -1,0 +1,160 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function currentCoupleMember(cid) {
+      let couplePath = /databases/$(database)/documents/couples/$(cid);
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      let couple = get(couplePath).data;
+      let user = get(userPath).data;
+      return signedIn() &&
+        couple.memberIds is list &&
+        couple.memberIds.size() == 2 &&
+        request.auth.uid in couple.memberIds &&
+        user.get('coupleId', null) == cid;
+    }
+
+    function validAssetId(assetId) {
+      return assetId.matches('[a-f0-9]{32}');
+    }
+
+    function chunkPath(cid, assetId, index) {
+      return /databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId)/chunks/$(index);
+    }
+
+    function validChunk(data, index, chunkCount, expectedBytes) {
+      return data.keys().hasOnly(['ownerUid', 'index', 'chunkCount', 'byteCount', 'payload']) &&
+        data.keys().hasAll(['ownerUid', 'index', 'chunkCount', 'byteCount', 'payload']) &&
+        data.ownerUid == request.auth.uid &&
+        data.index is int && data.index == index &&
+        data.chunkCount is int && data.chunkCount == chunkCount &&
+        data.chunkCount >= 1 && data.chunkCount <= 4 &&
+        index < chunkCount &&
+        data.byteCount is int && data.byteCount > 0 && data.byteCount <= 262144 &&
+        data.byteCount == expectedBytes &&
+        data.payload is bytes && data.payload.size() == data.byteCount;
+    }
+
+    function chunkExistsAndValid(cid, assetId, index, expectedBytes, chunkCount) {
+      let path = chunkPath(cid, assetId, index);
+      return exists(path) &&
+        validChunk(get(path).data, index, chunkCount, expectedBytes);
+    }
+
+    function validChunkLengths(data) {
+      return data.chunkByteCounts is list &&
+        data.chunkByteCounts.size() == data.chunkCount &&
+        (data.chunkCount == 1
+          ? data.chunkByteCounts[0] == data.byteCount
+          : data.chunkCount == 2
+            ? data.chunkByteCounts[0] + data.chunkByteCounts[1] == data.byteCount
+            : data.chunkCount == 3
+              ? data.chunkByteCounts[0] + data.chunkByteCounts[1] +
+                data.chunkByteCounts[2] == data.byteCount
+              : data.chunkByteCounts[0] + data.chunkByteCounts[1] +
+                data.chunkByteCounts[2] + data.chunkByteCounts[3] == data.byteCount) &&
+        data.chunkByteCounts[0] is int && data.chunkByteCounts[0] > 0 &&
+        data.chunkByteCounts[0] <= 262144 &&
+        (data.chunkCount < 2 ||
+          (data.chunkByteCounts[1] is int && data.chunkByteCounts[1] > 0 &&
+            data.chunkByteCounts[1] <= 262144)) &&
+        (data.chunkCount < 3 ||
+          (data.chunkByteCounts[2] is int && data.chunkByteCounts[2] > 0 &&
+            data.chunkByteCounts[2] <= 262144)) &&
+        (data.chunkCount < 4 ||
+          (data.chunkByteCounts[3] is int && data.chunkByteCounts[3] > 0 &&
+            data.chunkByteCounts[3] <= 262144));
+    }
+
+    function validChunkSet(cid, assetId, data) {
+      return data.chunkCount == 1
+        ? chunkExistsAndValid(cid, assetId, 0, data.chunkByteCounts[0], 1) &&
+          !exists(chunkPath(cid, assetId, 1)) &&
+          !exists(chunkPath(cid, assetId, 2)) &&
+          !exists(chunkPath(cid, assetId, 3))
+        : data.chunkCount == 2
+          ? chunkExistsAndValid(cid, assetId, 0, data.chunkByteCounts[0], 2) &&
+            chunkExistsAndValid(cid, assetId, 1, data.chunkByteCounts[1], 2) &&
+            !exists(chunkPath(cid, assetId, 2)) &&
+            !exists(chunkPath(cid, assetId, 3))
+          : data.chunkCount == 3
+            ? chunkExistsAndValid(cid, assetId, 0, data.chunkByteCounts[0], 3) &&
+              chunkExistsAndValid(cid, assetId, 1, data.chunkByteCounts[1], 3) &&
+              chunkExistsAndValid(cid, assetId, 2, data.chunkByteCounts[2], 3) &&
+              !exists(chunkPath(cid, assetId, 3))
+            : chunkExistsAndValid(cid, assetId, 0, data.chunkByteCounts[0], 4) &&
+              chunkExistsAndValid(cid, assetId, 1, data.chunkByteCounts[1], 4) &&
+              chunkExistsAndValid(cid, assetId, 2, data.chunkByteCounts[2], 4) &&
+              chunkExistsAndValid(cid, assetId, 3, data.chunkByteCounts[3], 4);
+    }
+
+    function validManifest(data, cid, assetId) {
+      return data.keys().hasAll([
+          'ownerUid', 'purpose', 'mimeType', 'byteCount', 'chunkCount', 'chunkByteCounts',
+          'sha256', 'createdAt', 'schemaVersion'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid', 'purpose', 'mimeType', 'byteCount', 'chunkCount', 'chunkByteCounts',
+          'sha256', 'createdAt', 'schemaVersion'
+        ]) &&
+        data.ownerUid == request.auth.uid &&
+        data.purpose in ['memory', 'note', 'bucketList'] &&
+        data.mimeType in ['image/jpeg', 'image/png', 'image/webp'] &&
+        data.byteCount is int && data.byteCount > 0 && data.byteCount <= 1048576 &&
+        data.chunkCount is int && data.chunkCount >= 1 && data.chunkCount <= 4 &&
+        validChunkLengths(data) &&
+        data.sha256 is string && data.sha256.matches('[a-f0-9]{64}') &&
+        data.createdAt == request.time &&
+        data.schemaVersion == 1 &&
+        validChunkSet(cid, assetId, data);
+    }
+
+    function canReadChunk(cid, assetId, index) {
+      let manifestPath = /databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId);
+      return exists(manifestPath)
+        ? index < get(manifestPath).data.chunkCount
+        : get(chunkPath(cid, assetId, index)).data.ownerUid == request.auth.uid;
+    }
+
+    match /couples/{cid}/mediaPocAssets/{assetId} {
+      allow get: if validAssetId(assetId) && currentCoupleMember(cid);
+      allow list: if false;
+      allow create: if validAssetId(assetId) &&
+        currentCoupleMember(cid) &&
+        validManifest(request.resource.data, cid, assetId);
+      allow update: if false;
+      allow delete: if validAssetId(assetId) && currentCoupleMember(cid);
+
+      match /chunks/{chunkId} {
+        allow get: if validAssetId(assetId) &&
+          chunkId.matches('0|1|2|3') &&
+          currentCoupleMember(cid) &&
+          canReadChunk(cid, assetId, int(chunkId));
+        allow list: if false;
+        allow create: if validAssetId(assetId) &&
+          chunkId.matches('0|1|2|3') &&
+          currentCoupleMember(cid) &&
+          !exists(/databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId)) &&
+          validChunk(
+            request.resource.data,
+            int(chunkId),
+            request.resource.data.chunkCount,
+            request.resource.data.byteCount
+          );
+        allow update: if false;
+        allow delete: if validAssetId(assetId) &&
+          chunkId.matches('0|1|2|3') &&
+          currentCoupleMember(cid) &&
+          (!exists(/databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId)) ||
+            !existsAfter(/databases/$(database)/documents/couples/$(cid)/mediaPocAssets/$(assetId)));
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -26,7 +26,8 @@ class OurlyAvatar extends StatelessWidget {
               .doc(uid);
     return StreamBuilder<DocumentSnapshot<Map<String, dynamic>>>(
       stream: ref.snapshots(),
-      builder: (_, snapshot) {
+      builder: (context, snapshot) {
+        final colors = Theme.of(context).colorScheme;
         final profile = snapshot.data?.data();
         final url =
             (profile?['photoUrl'] as String?) ?? (own ? me?.photoURL : null);
@@ -35,18 +36,18 @@ class OurlyAvatar extends StatelessWidget {
             (own ? me?.displayName : null) ??
             '';
         final fallback = ColoredBox(
-          color: const Color(0xFFFFE1EB),
+          color: colors.primaryContainer,
           child: Center(
             child: name.trim().isEmpty
                 ? Icon(
                     Icons.person_rounded,
-                    color: const Color(0xFFF0558A),
+                    color: colors.primary,
                     size: radius * 1.15,
                   )
                 : Text(
                     name.trim().characters.first.toUpperCase(),
                     style: TextStyle(
-                      color: const Color(0xFFF0558A),
+                      color: colors.primary,
                       fontSize: radius * .9,
                       fontWeight: FontWeight.w800,
                     ),
@@ -91,7 +92,8 @@ class OurlyPartnerAvatar extends StatelessWidget {
             .collection('couples')
             .doc(coupleId)
             .snapshots(),
-        builder: (_, snapshot) {
+        builder: (context, snapshot) {
+          final colors = Theme.of(context).colorScheme;
           final members = List<String>.from(
             snapshot.data?.data()?['memberIds'] ?? [],
           );
@@ -99,10 +101,10 @@ class OurlyPartnerAvatar extends StatelessWidget {
           return partner == null
               ? CircleAvatar(
                   radius: radius,
-                  backgroundColor: const Color(0xFFFFE1EB),
+                  backgroundColor: colors.primaryContainer,
                   child: Icon(
                     Icons.favorite_rounded,
-                    color: const Color(0xFFF0558A),
+                    color: colors.primary,
                     size: radius,
                   ),
                 )

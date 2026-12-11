@@ -1,0 +1,42 @@
+// Review-only proposal. Do not deploy automatically.
+// Add inside match /databases/{database}/documents.
+function validHomePin(data, uid) {
+  return data.keys().hasAll([
+      'uid', 'latitude', 'longitude', 'shared',
+      'departureAlertsEnabled', 'updatedAt'
+    ]) &&
+    data.keys().hasOnly([
+      'uid', 'latitude', 'longitude', 'shared',
+      'departureAlertsEnabled', 'updatedAt'
+    ]) &&
+    data.uid == uid && data.latitude is number && data.latitude >= -90 &&
+    data.latitude <= 90 && data.longitude is number &&
+    data.longitude >= -180 && data.longitude <= 180 &&
+    data.shared == true && data.departureAlertsEnabled is bool &&
+    data.updatedAt == request.time;
+}
+
+match /couples/{cid}/homePins/{uid} {
+  // The app reads the collection without a where() filter. Creation/update
+  // validation below requires every client-written pin to be shared.
+  allow read: if member(cid);
+  allow create: if member(cid)
+    && request.auth.uid == uid
+    && validHomePin(request.resource.data, uid);
+  allow update: if member(cid)
+    && request.auth.uid == uid
+    && request.resource.data.uid == resource.data.uid
+    && validHomePin(request.resource.data, uid);
+  allow delete: if member(cid) && request.auth.uid == uid;
+}
+
+match /couples/{cid}/homeDepartures/{eventId} {
+  allow read: if false;
+  allow create: if member(cid)
+    && request.resource.data.uid == request.auth.uid
+    && request.resource.data.transition == 'exit'
+    && request.resource.data.eventId == eventId
+    && request.resource.data.createdAt == request.time
+    && request.resource.data.keys().hasOnly(['uid', 'eventId', 'transition', 'createdAt']);
+  allow update, delete: if false;
+}

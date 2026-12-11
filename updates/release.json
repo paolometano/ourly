@@ -1,0 +1,11 @@
+{
+  "minimum_supported_build": 0,
+  "min_android_sdk": 24,
+  "application_id": "com.example.our_app",
+  "release_notes": "Introducing Couple Streak: keep a shared daily streak, watch its flame evolve as milestones are reached, and use up to 5 restores each month. Chat also adds swipe-to-reply, typing indicators, and unread badges.",
+  "apk_url": "https://drive.google.com/uc?export=download&id=1j0bqBuGdowRqkD9D2XHuQTFafj_C9v8K",
+  "latest_version": "2.0.3",
+  "sha256": "F747005D9CF4BFEEEF72366E167F5B91E31A4E60B26DFAC65E7BCA89A9376729",
+  "latest_build": 8,
+  "required": false
+}

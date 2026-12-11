@@ -7,6 +7,7 @@ import '../services/ourly_account.dart';
 import '../services/ourly_media.dart';
 import '../services/ourly_relationship.dart';
 import 'ourly_avatar.dart';
+import 'ourly_anniversary_setup.dart';
 
 class OurlyProfileEditor extends StatefulWidget {
   const OurlyProfileEditor({super.key, required this.uid});
@@ -18,13 +19,11 @@ class OurlyProfileEditor extends StatefulWidget {
 class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
   final _name = TextEditingController();
   final _phone = TextEditingController();
-  final _video = TextEditingController();
   bool _loading = true, _saving = false;
   XFile? _photo;
   String? _error;
   String? _coupleId;
   DateTime? _relationshipStart;
-  bool _relationshipChanged = false;
   @override
   void initState() {
     super.initState();
@@ -45,7 +44,6 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
           FirebaseAuth.instance.currentUser?.displayName ??
           '';
       _phone.text = data?['phone'] as String? ?? '';
-      _video.text = data?['videoCallUrl'] as String? ?? '';
       _coupleId = data?['coupleId'] as String?;
       if (_coupleId != null) {
         final couple = await FirebaseFirestore.instance
@@ -65,7 +63,6 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
   void dispose() {
     _name.dispose();
     _phone.dispose();
-    _video.dispose();
     super.dispose();
   }
 
@@ -86,18 +83,11 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
     if (_saving) return;
     final name = _name.text.trim();
     final phone = _phone.text.trim();
-    final video = _video.text.trim();
     if (name.isEmpty ||
         name.length > 60 ||
         (phone.isNotEmpty &&
-            !RegExp(r'^\+?[0-9 ()-]{6,24}$').hasMatch(phone)) ||
-        (video.isNotEmpty &&
-            (Uri.tryParse(video)?.scheme != 'https' ||
-                Uri.tryParse(video)?.host.isEmpty != false))) {
-      setState(
-        () => _error =
-            'Enter a name, a valid phone number, and an HTTPS video link.',
-      );
+            !RegExp(r'^\+?[0-9 ()-]{6,24}$').hasMatch(phone))) {
+      setState(() => _error = 'Enter a name and a valid phone number.');
       return;
     }
     setState(() {
@@ -106,7 +96,10 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
     });
     try {
       final user = FirebaseAuth.instance.currentUser!;
-      final url = _photo == null ? null : await OurlyMedia.upload(_photo!);
+      final asset = _photo == null
+          ? null
+          : await OurlyMedia.upload(_photo!, purpose: 'profile');
+      final url = asset?.secureUrl;
       await user.updateDisplayName(name);
       if (url != null) await user.updatePhotoURL(url);
       final db = FirebaseFirestore.instance;
@@ -114,19 +107,10 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
       batch.set(db.collection('users').doc(widget.uid), {
         'name': name,
         'phone': phone,
-        'videoCallUrl': video,
         'photoUrl': ?url,
+        if (asset?.publicId != null) 'photoPublicId': asset!.publicId,
         'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
-      if (_relationshipChanged &&
-          _coupleId != null &&
-          _relationshipStart != null) {
-        batch.update(db.collection('couples').doc(_coupleId), {
-          'relationshipStartDate': OurlyRelationship.timestampForDay(
-            _relationshipStart!,
-          ),
-        });
-      }
       await batch.commit();
       // Firebase replaces currentUser after profile updates. The original
       // User object can still contain the previous display name/photo.
@@ -174,29 +158,33 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
                   onTap: _saving
                       ? null
                       : () async {
-                          final today = OurlyRelationship.manilaDay(
-                            DateTime.now(),
-                          );
-                          final selected = await showDatePicker(
-                            context: context,
-                            helpText: 'Relationship Start Date',
-                            initialDate:
-                                _relationshipStart == null ||
-                                    _relationshipStart!.isAfter(today)
-                                ? today
-                                : _relationshipStart,
-                            firstDate: DateTime(1900),
-                            lastDate: DateTime(
-                              today.year,
-                              today.month,
-                              today.day,
+                          await Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => OurlyAnniversarySetup(
+                                uid: widget.uid,
+                                coupleId: _coupleId!,
+                                editing: true,
+                              ),
                             ),
                           );
-                          if (mounted && selected != null)
-                            setState(() {
-                              _relationshipStart = selected;
-                              _relationshipChanged = true;
-                            });
+                          if (!mounted) return;
+                          try {
+                            final couple = await FirebaseFirestore.instance
+                                .collection('couples')
+                                .doc(_coupleId)
+                                .get();
+                            if (mounted)
+                              setState(
+                                () => _relationshipStart =
+                                    OurlyRelationship.startDay(couple.data()),
+                              );
+                          } catch (_) {
+                            if (mounted)
+                              setState(
+                                () => _error = 'Unable to refresh your anniversary. Reopen this screen to retry.',
+                              );
+                          }
                         },
                 ),
                 const SizedBox(height: 16),
@@ -216,15 +204,6 @@ class _OurlyProfileEditorState extends State<OurlyProfileEditor> {
                 ),
               ),
               const SizedBox(height: 18),
-              TextField(
-                controller: _video,
-                keyboardType: TextInputType.url,
-                decoration: const InputDecoration(
-                  labelText: 'Video call link',
-                  helperText:
-                      'Optional · HTTPS meeting link shared with your partner',
-                ),
-              ),
               if (_error != null)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 16),

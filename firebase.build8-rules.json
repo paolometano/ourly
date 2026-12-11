@@ -1,0 +1,5 @@
+﻿{
+  "firestore": {
+    "rules": "docs/BUILD8_PROPOSED_FIRESTORE.rules"
+  }
+}

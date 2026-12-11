@@ -1,0 +1,265 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Shared content: title/body/authorId are required strings. createdAt and
+    // updatedAt are timestamps; date/photoUrl/category/time are optional.
+    // Plans use Class/Personal/Special; notes use Notes/Ideas/Lists.
+    // Existing documents without categories or times remain supported.
+    function signedIn() { return request.auth != null; }
+    function validHomePin(data, uid) {
+      return data.keys().hasAll([
+          'uid', 'latitude', 'longitude', 'shared',
+          'departureAlertsEnabled', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'latitude', 'longitude', 'shared',
+          'departureAlertsEnabled', 'updatedAt'
+        ]) && data.uid == uid && data.latitude is number &&
+        data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 &&
+        data.longitude <= 180 && data.shared == true &&
+        data.departureAlertsEnabled is bool && data.updatedAt == request.time;
+    }
+    function member(cid) {
+      return signedIn() && request.auth.uid in get(/databases/$(database)/documents/couples/$(cid)).data.memberIds;
+    }
+    function recentlySignedIn() {
+      return signedIn() && request.auth.token.auth_time is int &&
+        request.time.toMillis() / 1000 - request.auth.token.auth_time < 300;
+    }
+    // Self-removal is valid only alongside deletion of the private account and
+    // the departing member's shared contact/location documents in one commit.
+    function departing(cid) {
+      let uid = request.auth.uid;
+      let before = get(/databases/$(database)/documents/couples/$(cid)).data;
+      let after = getAfter(/databases/$(database)/documents/couples/$(cid)).data;
+      return recentlySignedIn() && uid in before.memberIds && before.memberIds.size() <= 2 &&
+        get(/databases/$(database)/documents/users/$(uid)).data.get('coupleId', null) == cid &&
+        !existsAfter(/databases/$(database)/documents/users/$(uid)) &&
+        after.memberIds == before.memberIds.removeAll([uid]) &&
+        !existsAfter(/databases/$(database)/documents/couples/$(cid)/profiles/$(uid)) &&
+        !existsAfter(/databases/$(database)/documents/couples/$(cid)/locations/$(uid));
+    }
+    function validDeparture(cid) {
+      let after = request.resource.data;
+      let oldCode = resource.data.inviteCode;
+      return departing(cid) &&
+        after.diff(resource.data).affectedKeys().hasOnly(['memberIds', 'inviteCode']) &&
+        !existsAfter(/databases/$(database)/documents/invites/$(oldCode)) &&
+        ((after.memberIds.size() == 0 && after.inviteCode == oldCode) ||
+          (after.memberIds.size() == 1 && after.inviteCode is string &&
+            after.inviteCode.matches('[A-Z0-9]{8}') && after.inviteCode != oldCode &&
+            getAfter(/databases/$(database)/documents/invites/$(after.inviteCode)).data ==
+              {'coupleId': cid, 'createdBy': after.memberIds[0]}));
+    }
+    // Optional shared anniversary: a real date, stored at Manila midnight.
+    function validRelationshipDate(data) {
+      return !('relationshipStartDate' in data) ||
+        (data.relationshipStartDate is timestamp &&
+          data.relationshipStartDate >= timestamp.date(1900, 1, 1) - duration.value(8, 'h') &&
+          data.relationshipStartDate <= request.time &&
+          (data.relationshipStartDate + duration.value(8, 'h')).hours() == 0 &&
+          data.relationshipStartDate.minutes() == 0 &&
+          data.relationshipStartDate.seconds() == 0 &&
+          data.relationshipStartDate.nanos() == 0);
+    }
+    function validContent(data, kind) {
+      return data.keys().hasAll(['title', 'body', 'authorId', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['title', 'body', 'authorId', 'createdAt', 'updatedAt', 'date', 'photoUrl', 'videoUrl', 'category', 'time', 'remindAt']) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        data.body is string && data.body.size() <= 20000 &&
+        data.authorId is string && data.authorId.size() > 0 && data.authorId.size() <= 128 &&
+        data.createdAt is timestamp && data.updatedAt is timestamp &&
+        (!('date' in data) || data.date is timestamp) &&
+        (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 2048 && data.photoUrl.matches('https://.*'))) &&
+        (!('videoUrl' in data) || (kind == 'memories' && data.videoUrl is string && data.videoUrl.size() <= 2048 && data.videoUrl.matches('https://.*'))) &&
+        (!('photoUrl' in data) || !('videoUrl' in data)) &&
+        (!('remindAt' in data) || (kind == 'plans' && data.remindAt is timestamp)) &&
+        (!('category' in data) ||
+          (kind == 'plans' && data.category in ['Class', 'Personal', 'Special']) ||
+          (kind == 'notes' && data.category in ['Notes', 'Ideas', 'Lists'])) &&
+        (!('time' in data) || (kind == 'plans' && data.time is string && data.time.size() <= 40));
+    }
+    // Partner-visible profiles contain only explicitly shared display/contact fields.
+    // Private email, push tokens, and preferences remain in owner-only users/{uid}.
+    function validSharedProfile(data, uid) {
+      return data.keys().hasAll(['uid', 'name', 'photoUrl', 'phone', 'videoCallUrl', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'name', 'photoUrl', 'phone', 'videoCallUrl', 'updatedAt']) &&
+        data.uid == uid && data.name is string && data.name.size() > 0 && data.name.size() <= 60 &&
+        data.photoUrl is string && data.photoUrl.size() <= 2048 &&
+        (data.photoUrl == '' || data.photoUrl.matches('https://.*')) &&
+        data.phone is string && data.phone.size() <= 24 && data.phone.matches('[+0-9 ()-]*') &&
+        data.videoCallUrl is string && data.videoCallUrl.size() <= 2048 &&
+        (data.videoCallUrl == '' || data.videoCallUrl.matches('https://.*')) &&
+        data.updatedAt == request.time;
+    }
+    // One current location per user; inactive records cannot retain coordinates.
+    function validLocation(data, uid) {
+      return data.keys().hasAll(['uid', 'sharing', 'updatedAt']) &&
+        data.uid is string && data.uid == uid && data.uid.size() > 0 && data.uid.size() <= 128 &&
+        data.sharing is bool && data.updatedAt is timestamp && data.updatedAt == request.time &&
+        ((data.sharing == false && data.keys().hasOnly(['uid', 'sharing', 'updatedAt'])) ||
+          (data.sharing == true &&
+            data.keys().hasAll(['latitude', 'longitude', 'accuracy', 'capturedAt']) &&
+            data.keys().hasOnly(['uid', 'sharing', 'updatedAt', 'latitude', 'longitude', 'accuracy', 'capturedAt']) &&
+            data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+            data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+            data.accuracy is number && data.accuracy >= 0 && data.accuracy <= 100000 &&
+            data.capturedAt is timestamp &&
+            data.capturedAt >= request.time - duration.value(60, 's') &&
+            data.capturedAt <= request.time + duration.value(30, 's')));
+    }
+    function validContentRead(data) {
+      return data.keys().hasOnly(['chat', 'plans', 'notes', 'memories']) &&
+        (!('chat' in data) || (data.chat is timestamp && data.chat <= request.time)) &&
+        (!('plans' in data) || (data.plans is timestamp && data.plans <= request.time)) &&
+        (!('notes' in data) || (data.notes is timestamp && data.notes <= request.time)) &&
+        (!('memories' in data) || (data.memories is timestamp && data.memories <= request.time));
+    }
+    function validContentReadUpdate() {
+      return validContentRead(request.resource.data) &&
+        (!('chat' in resource.data) ||
+          request.resource.data.chat >= resource.data.chat) &&
+        (!('plans' in resource.data) ||
+          request.resource.data.plans >= resource.data.plans) &&
+        (!('notes' in resource.data) ||
+          request.resource.data.notes >= resource.data.notes) &&
+        (!('memories' in resource.data) ||
+          request.resource.data.memories >= resource.data.memories);
+    }
+    function validTyping(data, uid) {
+      return data.keys().hasAll(['uid', 'isTyping', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'isTyping', 'updatedAt']) &&
+        data.uid == uid && data.isTyping is bool &&
+        data.updatedAt is timestamp && data.updatedAt == request.time;
+    }
+    function validMessage(data) {
+      return data.keys().hasAll(['text', 'senderId', 'createdAt']) &&
+        data.keys().hasOnly(['text', 'senderId', 'createdAt', 'type', 'mediaUrl', 'mediaPublicId', 'mediaKind']) &&
+        data.senderId == request.auth.uid && data.createdAt == request.time &&
+        data.text is string && data.text.size() <= 5000 &&
+        data.get('type', 'text') in ['text', 'image', 'video', 'audio'] &&
+        ((data.get('type', 'text') == 'text' && data.text.size() > 0 && !('mediaUrl' in data)) ||
+          (data.get('type', 'text') in ['image', 'video', 'audio'] &&
+            data.mediaUrl is string && data.mediaUrl.size() <= 2048 &&
+            data.mediaUrl.matches('https://res[.]cloudinary[.]com/b8nacntv/.*'))) &&
+        (!('mediaPublicId' in data) ||
+          (data.get('type', 'text') in ['image', 'video', 'audio'] &&
+            data.mediaPublicId is string && data.mediaPublicId.size() <= 512 &&
+            data.mediaPublicId.matches('ourly/chat/[A-Za-z0-9_/-]+'))) &&
+        (!('mediaKind' in data) ||
+          (data.get('type', 'text') == 'image' &&
+            data.mediaKind in ['gif', 'sticker']));
+    }
+    match /users/{uid} {
+      allow read: if signedIn() && request.auth.uid == uid;
+      allow create: if signedIn() && request.auth.uid == uid &&
+        (request.resource.data.get('coupleId', null) == null ||
+          uid in getAfter(/databases/$(database)/documents/couples/$(request.resource.data.coupleId)).data.memberIds);
+      allow update: if signedIn() && request.auth.uid == uid &&
+        (request.resource.data.get('coupleId', null) == resource.data.get('coupleId', null) ||
+          (resource.data.get('coupleId', null) == null &&
+            request.auth.uid in getAfter(/databases/$(database)/documents/couples/$(request.resource.data.coupleId)).data.memberIds));
+      allow delete: if signedIn() && request.auth.uid == uid && recentlySignedIn() &&
+        (!exists(/databases/$(database)/documents/users/$(uid)) ||
+          resource.data.get('coupleId', null) == null || departing(resource.data.coupleId));
+      match /contentReads/{readId} {
+        allow read: if signedIn() && request.auth.uid == uid && readId == 'current';
+        allow create: if signedIn() && request.auth.uid == uid &&
+          readId == 'current' && validContentRead(request.resource.data);
+        allow update: if signedIn() && request.auth.uid == uid &&
+          readId == 'current' && validContentReadUpdate();
+        allow delete: if false;
+      }    }
+    match /invites/{code} {
+      allow get: if signedIn() && resource.data.createdBy == request.auth.uid;
+      allow list: if false;
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['coupleId', 'createdBy']) &&
+        request.resource.data.keys().hasAll(['coupleId', 'createdBy']) &&
+        request.resource.data.coupleId is string && request.resource.data.coupleId.size() > 0 && request.resource.data.coupleId.size() <= 128 &&
+        getAfter(/databases/$(database)/documents/couples/$(request.resource.data.coupleId)).data.inviteCode == code &&
+        ((request.resource.data.createdBy == request.auth.uid &&
+          request.auth.uid in getAfter(/databases/$(database)/documents/couples/$(request.resource.data.coupleId)).data.memberIds) ||
+          (departing(request.resource.data.coupleId) &&
+            request.resource.data.createdBy in getAfter(/databases/$(database)/documents/couples/$(request.resource.data.coupleId)).data.memberIds));
+      allow update: if false;
+      allow delete: if signedIn() &&
+        departing(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coupleId) &&
+        get(/databases/$(database)/documents/couples/$(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.coupleId)).data.inviteCode == code;
+    }
+    match /couples/{cid} {
+      allow create: if signedIn() && request.resource.data.memberIds == [request.auth.uid] &&
+        (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('coupleId', null) == null) &&
+        request.resource.data.keys().hasAll(['memberIds', 'inviteCode', 'createdAt']) &&
+        request.resource.data.inviteCode is string && request.resource.data.inviteCode.matches('[A-Z0-9]{8}') &&
+        request.resource.data.createdAt == request.time &&
+        request.resource.data.keys().hasOnly(['memberIds', 'inviteCode', 'createdAt', 'relationshipStartDate']) &&
+        validRelationshipDate(request.resource.data);
+      allow get: if member(cid);
+      allow list: if false;
+      // Anniversary editing and atomic self-deletion are the only client edits.
+      allow update: if member(cid) && ((
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['relationshipStartDate']) &&
+        request.resource.data.keys().hasAll(['memberIds', 'inviteCode', 'createdAt', 'relationshipStartDate']) &&
+        validRelationshipDate(request.resource.data)) || validDeparture(cid));
+      allow delete: if false;
+      match /messages/{messageId} {
+        allow read: if member(cid);
+        allow create: if member(cid) && validMessage(request.resource.data);
+        allow update, delete: if false;
+      }
+      match /typing/{uid} {
+        allow read: if member(cid);
+        allow create: if member(cid) && request.auth.uid == uid &&
+          validTyping(request.resource.data, uid);
+        allow update: if member(cid) && request.auth.uid == uid &&
+          validTyping(request.resource.data, uid);
+        allow delete: if member(cid) && request.auth.uid == uid;
+      }      match /profiles/{uid} {
+        allow read: if member(cid);
+        allow create: if member(cid) && request.auth.uid == uid && validSharedProfile(request.resource.data, uid);
+        allow update: if member(cid) && request.auth.uid == uid &&
+          request.resource.data.uid == resource.data.uid && validSharedProfile(request.resource.data, uid);
+        allow delete: if member(cid) && request.auth.uid == uid;
+      }
+      match /locations/{uid} {
+        allow read: if member(cid);
+        allow create: if member(cid) && request.auth.uid == uid && validLocation(request.resource.data, uid);
+        allow update: if member(cid) && request.auth.uid == uid &&
+          request.resource.data.uid == resource.data.uid && validLocation(request.resource.data, uid);
+        allow delete: if member(cid) && request.auth.uid == uid;
+      }
+      match /homePins/{uid} {
+        allow read: if member(cid);
+        allow create: if member(cid) && request.auth.uid == uid &&
+          validHomePin(request.resource.data, uid);
+        allow update: if member(cid) && request.auth.uid == uid &&
+          request.resource.data.uid == resource.data.uid &&
+          validHomePin(request.resource.data, uid);
+        allow delete: if member(cid) && request.auth.uid == uid;
+      }
+      match /homeDepartures/{eventId} {
+        allow read: if false;
+        allow create: if member(cid) &&
+          request.resource.data.keys().hasOnly(['uid', 'eventId', 'transition', 'createdAt']) &&
+          request.resource.data.uid == request.auth.uid &&
+          request.resource.data.eventId == eventId &&
+          request.resource.data.transition == 'exit' &&
+          request.resource.data.createdAt == request.time;
+        allow update, delete: if false;
+      }
+      match /{kind}/{docId} {
+        allow read: if kind in ['notes','plans','memories'] && member(cid);
+        allow create: if kind in ['notes','plans','memories'] && member(cid) &&
+          validContent(request.resource.data, kind) &&
+          request.resource.data.authorId == request.auth.uid;
+        allow update: if kind in ['notes','plans','memories'] && member(cid) &&
+          validContent(request.resource.data, kind) &&
+          request.resource.data.authorId == resource.data.authorId &&
+          request.resource.data.createdAt == resource.data.createdAt;
+        allow delete: if kind in ['notes','plans','memories'] && member(cid);
+      }
+    }
+  }
+}

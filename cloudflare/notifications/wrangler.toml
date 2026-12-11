@@ -1,0 +1,16 @@
+name = "ourly-notifications"
+main = "worker.mjs"
+compatibility_date = "2026-10-20"
+workers_dev = true
+
+[vars]
+FIREBASE_PROJECT_ID = "ourly-fefb7"
+CLOUDINARY_CLOUD_NAME = "b8nacntv"
+
+[[ratelimits]]
+name = "MEDIA_UPLOAD_LIMITER"
+namespace_id = "1002"
+
+  [ratelimits.simple]
+  limit = 10
+  period = 60

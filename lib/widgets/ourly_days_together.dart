@@ -59,7 +59,7 @@ class _OurlyDaysTogetherState extends State<OurlyDaysTogether>
   @override
   Widget build(BuildContext context) => Text(
     widget.since == null
-        ? '—'
+        ? 'Set date'
         : '${OurlyRelationship.daysTogether(widget.since!)}',
     style: widget.style,
   );

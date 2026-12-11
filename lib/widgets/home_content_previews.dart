@@ -2,11 +2,9 @@ import '../services/ourly_preferences.dart';
 
 import 'package:flutter/material.dart';
 
-const _pink = Color(0xFFF0558A);
-Color get _ink =>
-    OurlyPreferences.instance.isDark ? Color(0xFFF8EDF3) : Color(0xFF2E2434);
-Color get _muted =>
-    OurlyPreferences.instance.isDark ? Color(0xFFC4B5C0) : Color(0xFF8D8190);
+Color get _pink => OurlyPreferences.instance.chatAccentColor;
+Color get _ink => OurlyPreferences.instance.appTextColor;
+Color get _muted => OurlyPreferences.instance.appMutedColor;
 
 /// A lightweight preview shared by the home feed's three collections.
 class HomePreviewItem {
@@ -61,7 +59,9 @@ class HomeContentPreviews extends StatelessWidget {
   final ValueChanged<int> onNavigate;
 
   @override
-  Widget build(BuildContext context) => Column(
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       _PreviewSection(
@@ -69,37 +69,38 @@ class HomeContentPreviews extends StatelessWidget {
         caption: 'Today & upcoming',
         stream: plans,
         icon: Icons.calendar_month_outlined,
-        color: _pink,
-        background: Color(0xFFFFE6EF),
+        color: colors.primary,
+        background: colors.primaryContainer,
         emptyText: 'Make time for each other. Add your next plan 💗',
         onTap: () => onNavigate(2),
         isPlans: true,
       ),
-      SizedBox(height: 20),
+      SizedBox(height: 22),
       _PreviewSection(
         title: 'Notes',
         caption: 'Little thoughts, shared with love',
         stream: notes,
         icon: Icons.sticky_note_2_outlined,
-        color: Color(0xFFF5B83D),
-        background: Color(0xFFFFF3DA),
+        color: colors.primary,
+        background: colors.primaryContainer,
         emptyText: 'A love note, an idea, a little list. Start one together 💕',
         onTap: () => onNavigate(3),
       ),
-      SizedBox(height: 20),
+      SizedBox(height: 22),
       _PreviewSection(
         title: 'Memories',
         caption: 'Moments worth keeping',
         stream: memories,
         icon: Icons.photo_library_outlined,
-        color: Color(0xFF8A7CF0),
-        background: Color(0xFFF0E8FF),
+        color: colors.primary,
+        background: colors.primaryContainer,
         emptyText: 'Your story belongs here. Save your first memory 💗',
         onTap: () => onNavigate(4),
         isMemories: true,
       ),
     ],
-  );
+    );
+  }
 }
 
 class _PreviewSection extends StatelessWidget {
@@ -133,7 +134,7 @@ class _PreviewSection extends StatelessWidget {
             child: OurlyText(
               title,
               style: TextStyle(
-                fontSize: 19,
+                fontSize: 18,
                 fontWeight: FontWeight.w900,
                 color: _ink,
               ),
@@ -209,6 +210,8 @@ class _PreviewSection extends StatelessWidget {
           return Material(
             color: OurlyPreferences.instance.surface,
             borderRadius: BorderRadius.circular(17),
+            elevation: 1,
+            shadowColor: _pink.withValues(alpha: .08),
             clipBehavior: Clip.antiAlias,
             child: Column(
               children: [
@@ -227,12 +230,14 @@ class _PreviewSection extends StatelessWidget {
 
   Widget _message(String text, {required String action}) => Material(
     color: OurlyPreferences.instance.surface,
-    borderRadius: BorderRadius.circular(17),
+    borderRadius: BorderRadius.circular(19),
+    elevation: 1,
+    shadowColor: _pink.withValues(alpha: .08),
     clipBehavior: Clip.antiAlias,
     child: InkWell(
       onTap: onTap,
       child: Padding(
-        padding: EdgeInsets.all(20),
+        padding: EdgeInsets.all(21),
         child: Column(
           children: [
             Icon(icon, color: color, size: 28),
@@ -260,19 +265,19 @@ class _PreviewSection extends StatelessWidget {
   Widget _row(HomePreviewItem item) => InkWell(
     onTap: onTap,
     child: Padding(
-      padding: EdgeInsets.symmetric(horizontal: 12, vertical: 14),
+      padding: EdgeInsets.symmetric(horizontal: 14, vertical: 13),
       child: Row(
         children: [
           Container(
-            width: 43,
-            height: 43,
+            width: 44,
+            height: 44,
             decoration: BoxDecoration(
               color: background,
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(14),
             ),
             child: Icon(icon, color: color, size: 23),
           ),
-          SizedBox(width: 12),
+          SizedBox(width: 13),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -282,7 +287,7 @@ class _PreviewSection extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 13,
+                    fontSize: 13.5,
                     fontWeight: FontWeight.w800,
                     color: _ink,
                   ),
@@ -316,7 +321,9 @@ class _PreviewSection extends StatelessWidget {
 
   Widget _memory(HomePreviewItem item) => Material(
     color: OurlyPreferences.instance.surface,
-    borderRadius: BorderRadius.circular(14),
+    borderRadius: BorderRadius.circular(16),
+    elevation: 1,
+    shadowColor: _pink.withValues(alpha: .08),
     clipBehavior: Clip.antiAlias,
     child: InkWell(
       onTap: onTap,
